@@ -1,4 +1,4 @@
-#!/usr/bin/env -S python3 -I -S
+#!/usr/bin/env -S python3 -I -S -B
 """my-syncthing -- set up and watch a Syncthing cluster from ONE config.
 
 The cluster config says which host is the hub, where it listens, which
@@ -11,6 +11,7 @@ PYTHONPATH and the user's site out, -S skips site.
 from __future__ import annotations
 
 import contextlib
+import errno
 import http.client
 import hashlib
 import io
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -36,8 +38,8 @@ from collections.abc import Callable, Sequence
 from typing import Final, NoReturn, cast
 
 NAME: Final = "my-syncthing"
-VERSION: Final = "1.0"
-SCRIPT_COMMIT = "af4165f"
+VERSION: Final = "1.3"
+SCRIPT_COMMIT = "c3559f257"
 SCRIPT_RELEASE = ""
 CONFIG_ENV: Final = "MY_SYNCTHING_CONFIG"
 ON_MAC: Final = platform.system() == "Darwin"
@@ -61,7 +63,15 @@ def err(code: str, msg: str, exit_code: int = 2) -> NoReturn:
 
 
 class Down(Err):
-    """Syncthing does not answer: a condition for status, an error elsewhere."""
+    """Syncthing does not answer: a condition for status, an error elsewhere.
+
+    SLOW: it is there but did not answer within API_TIMEOUT -- busy (a scan
+    of a large folder, say), not gone; `check` counts that only when the
+    next check finds it slow too."""
+
+    def __init__(self, code: str, msg: str, slow: bool = False) -> None:
+        super().__init__(code, msg)
+        self.slow = slow
 
 
 # What the run is doing right now -- said when it is interrupted (Ctrl-C).
@@ -145,9 +155,11 @@ STATE_DIR=""              # my-syncthing's own state; empty: the platform's
                           # per-user state directory
 
 ## check: the conditions that count, and when a held one is told
-CONDITIONS="not-running hub-unreachable folder-error conflicts out-of-sync drift"
+CONDITIONS="not-running not-answering hub-unreachable folder-error disk-low conflicts out-of-sync drift"
 HUB_GRACE=15m             # hub-unreachable counts after this long
 SYNC_GRACE=1h             # out-of-sync counts after this long
+DISK_LOW_FACTOR=2         # disk-low counts while a volume's free space is below this many
+                          # times the floor at which Syncthing itself stops syncing
 ALERT_NOW=""              # run at once with <subject> <body>, e.g. a desktop notification
 ALERT_LATER=""            # run once if it still holds ALERT_DELAY later, e.g. a mail
 ALERT_DELAY=30m
@@ -163,9 +175,9 @@ ALERT_DELAY=30m
 
 KEYS: Final = ("HUB", "HUB_ADDRESSES", "HUB_LISTEN", "PEER_LISTEN", "PHONE_HOME", "SYNC_USER",
                "SERVICE", "SYNCTHING_HOME", "CHECK_AGENT", "CHECK_INTERVAL", "CONNECT_WAIT", "GUI_TLS", "STATE_DIR",
-               "CONDITIONS", "HUB_GRACE", "SYNC_GRACE", "ALERT_NOW", "ALERT_LATER", "ALERT_DELAY")
-CONDITION_NAMES: Final = ("not-running", "hub-unreachable", "folder-error", "conflicts",
-                          "out-of-sync", "drift")
+               "CONDITIONS", "HUB_GRACE", "SYNC_GRACE", "DISK_LOW_FACTOR", "ALERT_NOW", "ALERT_LATER", "ALERT_DELAY")
+CONDITION_NAMES: Final = ("not-running", "not-answering", "hub-unreachable", "folder-error", "disk-low",
+                          "conflicts", "out-of-sync", "drift")
 DEVICE_ID: Final = re.compile(r"[A-Z2-7]{7}(-[A-Z2-7]{7}){7}")
 FOLDER_KEYS: Final = ("hosts", "label", "versioning", "ignore", "perms", "xattrs")
 SERVICES: Final = ("agent", "daemon", "none")
@@ -202,6 +214,7 @@ class Config:
     conditions: tuple[str, ...]
     hub_grace: int
     sync_grace: int
+    disk_low_factor: float            # >= 1
     alert_now: str
     alert_later: str
     alert_delay: int
@@ -273,11 +286,47 @@ def parse_folder(fid: str, spec: str) -> Folder:
                   ignore_perms=kv.get("perms", "ignore") == "ignore", xattrs=kv.get("xattrs") == "on")
 
 
-def config_search_paths() -> list[str]:
-    """Where the config is looked for, after $MY_SYNCTHING_CONFIG and --config."""
-    links = os.environ.get("LINKS") or "/LINKS"
-    return [f"{links}/default/{NAME}.conf", f"{links}/default/{NAME}",
-            os.path.expanduser(f"~/.{NAME}.conf"), f"/etc/{NAME}.conf", f"/usr/local/etc/{NAME}.conf"]
+SITE_CONF: Final = "/LINKS/default/site.conf"   # the one site path this tool knows
+
+
+@dataclass(frozen=True)
+class Site:
+    """What the site file says about configs; empty: the neutral values (no site directory)."""
+    config_search_dir: str = ""
+    config_offer_dir: str = ""
+    config_offer_note: str = ""
+
+
+def read_site(path: str = SITE_CONF) -> Site:
+    """The site file, read and never run: plain KEY="value" lines, a $ or ` in none. Not there: the
+    neutral values. There but unreadable -- a link to nothing, a folder it cannot search -- an error:
+    the neutral values would quietly look in other places than every other tool of the site."""
+    try:
+        with open(path) as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            err("00081", f"cannot read {path} (a link to nothing) -- the site's directories for every tool")
+        return Site()
+    except OSError as e:
+        err("00081", f"cannot read {path} ({e.strerror}) -- the site's directories for every tool")
+    kv: dict[str, str] = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        m = re.fullmatch(r'\s*([A-Za-z_][A-Za-z0-9_]*)="([^"$`]*)"\s*', line)
+        if m:
+            kv[m.group(1)] = m.group(2)
+        elif line.strip() and not line.lstrip().startswith("#"):
+            err("00082", f'{path}:{n}: not a plain KEY="value" line -- the site file is read the same by '
+                         f"every tool, never run")
+    return Site(kv.get("CONFIG_SEARCH_DIR", ""), kv.get("CONFIG_OFFER_DIR", ""), kv.get("CONFIG_OFFER_NOTE", ""))
+
+
+def config_search_paths(site: Site) -> list[str]:
+    """Where the config is looked for, after $MY_SYNCTHING_CONFIG and --config: the site's search
+    directory (both names), then ~, /etc, /usr/local/etc."""
+    near = site.config_search_dir
+    return ([f"{near}/{NAME}.conf", f"{near}/{NAME}"] if near else []) + [
+        os.path.expanduser(f"~/.{NAME}.conf"), f"/etc/{NAME}.conf", f"/usr/local/etc/{NAME}.conf"]
 
 
 def find_config(named: str) -> str:
@@ -288,14 +337,24 @@ def find_config(named: str) -> str:
         if not os.path.isfile(explicit):
             err("00011", f"config file '{explicit}' is not there ({'$' + CONFIG_ENV if env else '--config'})")
         return explicit
-    found = next((p for p in config_search_paths() if os.path.isfile(p)), "")
+    site = read_site()
+    search = config_search_paths(site)
+    found = next((p for p in search if os.path.isfile(p)), "")
     if found:
         return found
-    search = config_search_paths()
-    offer = [p for p in (f"/etc/{NAME}.conf", os.path.expanduser(f"~/.{NAME}.conf")) if p in search]
     err("00012", "no config found -- the cluster (hub, devices, folders) is site-specific;\n"
-        "    --> write one, most common place first (all places: --help):\n"
-        + "\n".join(f"        > {NAME} --create-config > {p}" for p in offer))
+        "    --> write one, most common place first (all places: --help):\n" + config_offer(site, search))
+
+
+def config_offer(site: Site, search: list[str]) -> str:
+    """Where to write a config, most common place first, one paste-ready line each: the site's offer
+    directory (its note beside it) while the site's search directory -- links to the real files, never offered itself --
+    is searched, then /etc and ~."""
+    offer = ([(f"{site.config_offer_dir}/{NAME}.conf", site.config_offer_note)]
+             if site.config_offer_dir and site.config_search_dir and site.config_offer_dir != site.config_search_dir
+             else [])
+    offer += [(p, "") for p in (f"/etc/{NAME}.conf", os.path.expanduser(f"~/.{NAME}.conf")) if p in search]
+    return "\n".join(f"        > {NAME} --create-config > {p}" + (f"   ({note})" if note else "") for p, note in offer)
 
 
 def read_config(path: str) -> Config:
@@ -334,6 +393,13 @@ def read_config(path: str) -> Config:
             err("00016", f"CONDITIONS: '{c}' -- the conditions are {', '.join(CONDITION_NAMES)}")
     if v("GUI_TLS") not in ("", "yes", "no"):
         err("00017", f"GUI_TLS='{v('GUI_TLS')}' -- yes, no, or empty (left as it is)")
+    try:
+        factor = float(v("DISK_LOW_FACTOR"))
+    except ValueError:
+        factor = 0.0
+    if not 1 <= factor < float("inf"):
+        err("00077", f"DISK_LOW_FACTOR='{v('DISK_LOW_FACTOR')}': a number, 1 or more -- 1 tells only once "
+            f"Syncthing's own floor is passed")
     hub = v("HUB").lower()       # host names compare as this_host() gives them
     for f in folders.values():
         if hub and hub not in f.hosts:
@@ -346,7 +412,7 @@ def read_config(path: str) -> Config:
         check_agent=yes(v("CHECK_AGENT"), "CHECK_AGENT"),
         check_interval=duration(v("CHECK_INTERVAL"), "CHECK_INTERVAL"), state_dir=v("STATE_DIR"),
         conditions=conds, hub_grace=duration(v("HUB_GRACE"), "HUB_GRACE"),
-        sync_grace=duration(v("SYNC_GRACE"), "SYNC_GRACE"), alert_now=v("ALERT_NOW"),
+        sync_grace=duration(v("SYNC_GRACE"), "SYNC_GRACE"), disk_low_factor=factor, alert_now=v("ALERT_NOW"),
         alert_later=v("ALERT_LATER"), alert_delay=duration(v("ALERT_DELAY"), "ALERT_DELAY"),
         connect_wait=duration(v("CONNECT_WAIT"), "CONNECT_WAIT"), gui_tls=v("GUI_TLS"),
         devices=devices, folders=folders)
@@ -546,6 +612,9 @@ class _PinnedHandler(urllib.request.HTTPSHandler):
         return self.do_open(Conn, req, context=self._ctx)  # pyright: ignore[reportUnknownMemberType]  # typeshed: untyped
 
 
+API_TIMEOUT = 20.0                    # seconds one REST call may take; the tests lower it
+
+
 @dataclass
 class Api:
     """One Syncthing instance, found through its own config.xml."""
@@ -563,13 +632,16 @@ class Api:
         try:
             opener = urllib.request.build_opener(_PinnedHandler(self.ctx, self.pin)) if self.ctx \
                 else urllib.request.build_opener()
-            with opener.open(req, timeout=20) as r:
+            with opener.open(req, timeout=API_TIMEOUT) as r:
                 raw = r.read()
         except urllib.error.HTTPError as e:
             err("00025", f"Syncthing refused {method} {path} [HTTP {e.code}]: "
                 f"{e.read().decode(errors='replace').strip()[:200]}")
         except (urllib.error.URLError, OSError) as e:
             reason = getattr(e, "reason", e)
+            if isinstance(reason, socket.timeout):       # TimeoutError from 3.10 on; 3.9's own class
+                raise Down("00076", f"Syncthing does not answer within {API_TIMEOUT:g}s at {self.base} "
+                           f"[{reason}]", slow=True) from e
             raise Down("00026", f"Syncthing does not answer at {self.base} [{reason}]") from e
         if not raw.strip():
             return None
@@ -847,6 +919,7 @@ class FolderFacts:
     type: str
     paused: bool
     state: str
+    error: str                              # Syncthing's own words for state "error"
     need_bytes: int
     global_bytes: int
     errors: int
@@ -856,6 +929,82 @@ class FolderFacts:
     files: tuple[int, int]                  # local, global
 
 
+@dataclass(frozen=True)
+class DiskFacts:
+    """A volume Syncthing needs room on, and the floor below which it stops syncing there."""
+    what: str                          # "the database" or "folder <id>"
+    path: str
+    free: int                          # bytes
+    total: int
+    floor: float                       # Syncthing's setting: its value ...
+    unit: str                          # ... and its unit: %, or "", kB, MB, GB, TB
+
+    def floor_bytes(self) -> float:
+        if self.unit == "%":
+            return self.total * self.floor / 100
+        return self.floor * SIZE_UNITS.get(self.unit[:1].upper(), 1)
+
+
+SIZE_UNITS: Final = {"K": 1000, "M": 1000 ** 2, "G": 1000 ** 3, "T": 1000 ** 4}
+
+
+def disk_usage(path: str) -> tuple[int, int]:
+    """Free and total bytes of PATH's volume."""
+    du = shutil.disk_usage(path)
+    return du.free, du.total
+
+
+NO_ROUTE: Final = frozenset({errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL})
+
+
+def network_down() -> str:
+    """Why this machine has no route out -- '' while it has one. A sleeping laptop's dark wakes
+    run `check` with no network: an unreachable hub is then nobody's to fix. A UDP connect sends
+    nothing: it only asks the routing table for a documentation address (RFC 5737, RFC 3849).
+    Only "no route" counts: a socket a sandbox or firewall refuses says nothing about the link."""
+    why = ""
+    for family, addr in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.connect((addr, 9))
+            return ""
+        except OSError as e:
+            if e.errno not in NO_ROUTE:
+                return ""
+            why = e.strerror or str(e)
+    return why
+
+
+def dark_wake() -> str:
+    """Why this Mac is in a dark wake -- '' while it is awake for a user, and off a Mac. A dark
+    wake keeps a route (TCPKeepAlive) yet need not resolve names, so it is offline all the same.
+    Its sign: pmset's capabilities lack Graphics ("CPU Network", against "CPU Graphics Audio
+    Network" awake). A pmset that says nothing is no evidence: online."""
+    if not ON_MAC or not shutil.which("pmset"):
+        return ""
+    p = run(["pmset", "-g", "systemstate"], "awake, or a dark wake?")
+    m = re.search(r"Capabilities are:(.*)", p.stdout or "")
+    caps = m.group(1).split() if p.returncode == 0 and m else ["Graphics"]
+    return "" if "Graphics" in caps else f"dark wake (pmset: {' '.join(caps)})"
+
+
+def offline() -> str:
+    """Why this machine is offline -- '' while it is online: no route out, or a dark wake."""
+    return network_down() or dark_wake()
+
+
+def disk_facts(what: str, path: str, floor: JObj) -> list[DiskFacts]:
+    """PATH's volume against FLOOR, a size setting of Syncthing's ({value, unit}). Nothing where
+    Syncthing keeps no floor, or where the path cannot be asked: there is nothing to compare."""
+    if not jnum(floor, "value"):
+        return []
+    try:
+        free, total = disk_usage(path)
+    except OSError:
+        return []
+    return [DiskFacts(what, path, free, total, jnum(floor, "value"), jstr(floor, "unit"))] if total else []
+
+
 @dataclass
 class Facts:
     host: str
@@ -863,10 +1012,13 @@ class Facts:
     version: str
     uptime: int
     conns: dict[str, JObj]
+    seen: dict[str, str]               # device ID -> when Syncthing last saw it (its lastSeen)
     folders: list[FolderFacts]
+    disks: list[DiskFacts]
     plan: Plan | None                  # None: this host is not in the config yet
     api: str                           # where its REST API answered
     dials: str                         # what Syncthing last dialled, and how it went
+    offline: str                       # why this machine is offline; '' while it is online
 
 
 def count_conflicts(path: str) -> int:
@@ -887,6 +1039,20 @@ def conflict_names(path: str) -> list[str]:
     return sorted(found)
 
 
+def last_seen(api: Api) -> dict[str, str]:
+    """When Syncthing last saw each device, by device ID -- its own record, kept across restarts."""
+    return {dev: jstr(jobj(v, "device statistics"), "lastSeen") for dev, v in api.obj("/rest/stats/device").items()}
+
+
+def link(c: JObj, seen: str) -> str:
+    """One device's connection, the raw value beside the conclusion. A device that is not
+    connected says when it last was: a caller asking "connected since <time>?" gets an answer a
+    momentary state cannot give. SEEN is its lastSeen: none, or year 1970, for one never seen."""
+    if c.get("connected") is True:
+        return f"connected via {jstr(c, 'address')} since {when(jstr(c, 'startedAt'))} [{jstr(c, 'type')}]"
+    return "NOT connected, " + (f"last seen {when(seen)}" if seen[:4] > "1970" else "never seen")
+
+
 def gather(cfg: Config, api: Api, host: str) -> Facts:
     PHASE[0] = "reading Syncthing's state"
     st = api.obj("/rest/system/status")
@@ -895,6 +1061,7 @@ def gather(cfg: Config, api: Api, host: str) -> Facts:
     conns = {k: jobj(v, "connection") for k, v in jobj(api.obj("/rest/system/connections").get("connections"),
                                                         "connections").items()}
     folders: list[FolderFacts] = []
+    disks = disk_facts("the database", syncthing_home(cfg), jsub(api.obj("/rest/config/options"), "minHomeDiskFree"))
     for fo in sorted((jobj(x, "folder") for x in jlist(api.get("/rest/config/folders"))),
                      key=lambda o: jstr(o, "id")):
         fid = jstr(fo, "id")
@@ -907,9 +1074,12 @@ def gather(cfg: Config, api: Api, host: str) -> Facts:
                 c = api.obj(f"/rest/db/completion?folder={fid}&device={dev}")
                 remotes.append((cfg.name_of(dev), jnum(c, "completion"), jstr(c, "remoteState")))
         path = jstr(fo, "path")
+        if fo.get("paused") is not True:
+            disks += disk_facts(f"folder {fid}", path, jsub(fo, "minDiskFree"))
         folders.append(FolderFacts(
             id=fid, label=jstr(fo, "label"), path=path, type=jstr(fo, "type"), paused=fo.get("paused") is True,
-            state=jstr(ds, "state"), need_bytes=jint(ds, "needBytes"), global_bytes=jint(ds, "globalBytes"),
+            state=jstr(ds, "state"), error=jstr(ds, "error"),
+            need_bytes=jint(ds, "needBytes"), global_bytes=jint(ds, "globalBytes"),
             errors=errs + (1 if jstr(ds, "state") == "error" else 0),
             changed=jstr(ds, "stateChanged"), files=(jint(ds, "localFiles"), jint(ds, "globalFiles")),
             conflicts=count_conflicts(path) if "conflicts" in cfg.conditions and os.path.isdir(path) else 0,
@@ -919,8 +1089,9 @@ def gather(cfg: Config, api: Api, host: str) -> Facts:
     # config only says what it SHOULD dial (until --install, the two differ)
     dialled = sorted(jsub(st, "lastDialStatus").items())
     dials = "; ".join(f"{a}: {jstr(jobj(v, 'dial status'), 'error') or 'ok'}" for a, v in dialled) or "no dial yet"
-    return Facts(host=host, my_id=my_id, version=version, uptime=jint(st, "uptime"), conns=conns, api=api.base,
-                 folders=folders, plan=plan, dials=dials)
+    return Facts(host=host, my_id=my_id, version=version, uptime=jint(st, "uptime"), conns=conns,
+                 seen=last_seen(api), api=api.base, folders=folders, disks=disks, plan=plan, dials=dials,
+                 offline=offline())
 
 
 @dataclass(frozen=True)
@@ -934,20 +1105,27 @@ def conditions(cfg: Config, f: Facts) -> list[Condition]:
     found: list[Condition] = []
     if f.host != cfg.hub and cfg.hub in cfg.devices:
         c = f.conns.get(cfg.devices[cfg.hub], {})
-        if c.get("connected") is not True:
+        if c.get("connected") is not True and not f.offline:
             found.append(Condition("hub-unreachable", f"hub {cfg.hub} not connected [{f.dials}]", cfg.hub_grace))
     for fo in f.folders:
         if fo.paused:
             continue
         if fo.errors:
-            found.append(Condition("folder-error", f"{fo.id}: {fo.errors} error(s), state {fo.state} "
-                                   f"(`{NAME} diag errors`)"))
+            found.append(Condition("folder-error", f"{fo.id}: {fo.errors} error(s), state {fo.state}"
+                                   f"{': ' + fo.error if fo.error else ''} (`{NAME} diag errors`)"))
         if fo.conflicts:
             found.append(Condition("conflicts", f"{fo.id}: {fo.conflicts} *.sync-conflict-* file(s) "
                                    f"(`{NAME} -V status` names them)"))
         if fo.need_bytes:
             found.append(Condition("out-of-sync", f"{fo.id}: needs {human(fo.need_bytes)} [state {fo.state}]",
                                    cfg.sync_grace))
+    for d in f.disks:
+        if d.free < d.floor_bytes() * cfg.disk_low_factor:
+            where = "BELOW" if d.free < d.floor_bytes() else "near"
+            found.append(Condition("disk-low", f"{d.what} ({d.path}): {100 * d.free / d.total:.2f} % free "
+                                   f"[{human(d.free)} of {human(d.total)}] -- {where} Syncthing's floor "
+                                   f"{d.floor:g} {d.unit or 'B'}, below which it stops syncing "
+                                   f"(told below {cfg.disk_low_factor:g} x the floor)"))
     if f.plan is None:
         found.append(Condition("drift", f"this host is not in the config: DEVICE_{f.host}={f.my_id}"))
     elif f.plan.todo() or f.plan.blocked:
@@ -984,14 +1162,14 @@ def render(cfg: Config, f: Facts, st: dict[str, dict[str, dict[str, float]]]) ->
         for h, dev in sorted(cfg.devices.items()):
             if h == f.host:
                 continue
-            c = f.conns.get(dev, {})
-            out(f"   > {h}: " + (f"connected via {jstr(c, 'address')} since {when(jstr(c, 'startedAt'))} "
-                                 f"[{jstr(c, 'type')}]" if c.get("connected") is True else "NOT connected"))
+            out(f"   > {h}: {link(f.conns.get(dev, {}), f.seen.get(dev, ''))}")
     elif cfg.hub in cfg.devices:
-        c = f.conns.get(cfg.devices[cfg.hub], {})
-        out(f"    > hub {cfg.hub}: " + (f"connected via {jstr(c, 'address')} since {when(jstr(c, 'startedAt'))} "
-                                       f"[{jstr(c, 'type')}]" if c.get("connected") is True else
-                                       f"NOT connected [{f.dials}]"))
+        hub = cfg.devices[cfg.hub]
+        c = f.conns.get(hub, {})
+        away = "" if c.get("connected") is True else f" [{f.dials}]"
+        if away and f.offline:
+            away += f" -- this Mac is offline [{f.offline}]"
+        out(f"    > hub {cfg.hub}: {link(c, f.seen.get(hub, ''))}{away}")
     for fo in f.folders:
         if fo.paused:
             since = st["disabled"].get(fo.id, {}).get("at")
@@ -1028,6 +1206,16 @@ def render(cfg: Config, f: Facts, st: dict[str, dict[str, dict[str, float]]]) ->
             out(f"    > {n}")
 
 
+def no_answer(cfg: Config, e: Down) -> list[Condition]:
+    """The condition when Syncthing does not answer. Refused or missing:
+    not-running, at once. There but slow: not-answering -- it runs, starved or
+    busy -- only when the NEXT check finds it slow too: its grace is half
+    CHECK_INTERVAL, so one slow answer is never told and two in a row always
+    are, however the timer drifts. `status` shows either at once."""
+    c = Condition("not-answering", e.msg, cfg.check_interval // 2) if e.slow else Condition("not-running", e.msg, 0)
+    return [c] if c.name in cfg.conditions else []
+
+
 def report(conds: Sequence[Condition]) -> int:
     for c in conds:
         sys.stderr.write(f"!!! {c.name}: {c.detail}\n")
@@ -1045,8 +1233,8 @@ def cmd_status(cfg: Config) -> int:
         api = connect(cfg)
         facts = gather(cfg, api, host)
     except Down as e:
-        out(f" >>> {host}: Syncthing NOT running")
-        return report([c for c in [Condition("not-running", e.msg)] if c.name in cfg.conditions])
+        out(f" >>> {host}: Syncthing NOT {'answering in time' if e.slow else 'running'}")
+        return report(no_answer(cfg, e))
     render(cfg, facts, st)
     return report(conditions(cfg, facts))
 
@@ -1069,10 +1257,12 @@ def alert(cmd: str, subject: str, body: str) -> None:
 def cmd_check(cfg: Config) -> int:
     host = this_host()
     st = load_state(cfg)
+    offline = ""
     try:
-        conds = conditions(cfg, gather(cfg, connect(cfg), host))
+        facts = gather(cfg, connect(cfg), host)
+        conds, offline = conditions(cfg, facts), facts.offline
     except Down as e:
-        conds = [c for c in [Condition("not-running", e.msg)] if c.name in cfg.conditions]
+        conds = no_answer(cfg, e)
     PHASE[0] = "telling the conditions"
     now = time.time()
     held: list[Condition] = []
@@ -1091,7 +1281,8 @@ def cmd_check(cfg: Config) -> int:
                   + time.strftime("%Y-%m-%d %H:%M", time.localtime(rec["first"] + c.grace)))
             rec["later"] = now
     for name in [n for n in seen if n not in {c.name for c in conds}]:
-        if seen[name].get("now"):
+        # Offline, the hub's state is unknown, not cleared: forget it, so its clock starts afresh.
+        if seen[name].get("now") and not (offline and name == "hub-unreachable"):
             alert(cfg.alert_now, f"{NAME} {host}: {name} cleared", "")
         del seen[name]
     save_state(cfg, st)
@@ -1177,6 +1368,7 @@ def cmd_doctor(cfg: Config, args: list[str]) -> int:
     PHASE[0] = "examining the folders"
     my_id = jstr(api.obj("/rest/system/status"), "myID")
     conns = jsub(api.obj("/rest/system/connections"), "connections")
+    seen = last_seen(api)
     folders = {jstr(o, "id"): o for o in (jobj(x, "folder") for x in jlist(api.get("/rest/config/folders")))}
     for fid in folder_ids(api, args):
         fo = folders[fid]
@@ -1186,9 +1378,7 @@ def cmd_doctor(cfg: Config, args: list[str]) -> int:
         out(f" >>> folder {fid} ({path}) on {this_host()}")
         out("  >> 1 connection -- nothing comes from a device that is not connected")
         for dev in remotes:
-            c = jsub(conns, dev)
-            out(f"    > {cfg.name_of(dev)} [{dev[:7]}]: " + (f"connected via {jstr(c, 'address')}"
-                                                          if c.get("connected") is True else "NOT connected"))
+            out(f"    > {cfg.name_of(dev)} [{dev[:7]}]: {link(jsub(conns, dev), seen.get(dev, ''))}")
         ds = api.obj(f"/rest/db/status?folder={fid}")
         out("  >> 2 state -- 'syncing' works on it; 'idle' with files still needed is stuck")
         out(f"    > {jstr(ds, 'state')}; {jint(ds, 'localFiles')} file(s) here of {jint(ds, 'globalFiles')}; "
@@ -1239,11 +1429,37 @@ def cmd_doctor(cfg: Config, args: list[str]) -> int:
     return 0
 
 
+def scan_targets(api: Api, args: list[str]) -> list[tuple[str, str]]:
+    """What `rescan` asks Syncthing to scan, as (folder, path below its root):
+    a folder id is the whole folder (""); an absolute path is that path in the
+    deepest folder holding it -- the folder root itself is the whole folder;
+    no argument is every folder. A path in no folder is an error."""
+    ids = [a for a in args if not a.startswith("/")]
+    found = [(fid, "") for fid in folder_ids(api, ids)] if ids or not args else []
+    if len(ids) == len(args):
+        return found
+    roots = [(jstr(o, "id"), os.path.realpath(os.path.expanduser(jstr(o, "path"))))
+             for o in (jobj(x, "folder") for x in jlist(api.get("/rest/config/folders")))]
+    for a in args:
+        if not a.startswith("/"):
+            continue
+        real = os.path.realpath(a)
+        hits = [(fid, os.path.relpath(real, root)) for fid, root in roots
+                if real == root or real.startswith(root.rstrip(os.sep) + os.sep)]
+        if not hits:
+            err("00080", f"{a} lies in no folder on this host -- its folders: "
+                         f"{', '.join(f'{fid} ({root})' for fid, root in roots) or 'none'}")
+        fid, rel = min(hits, key=lambda h: len(h[1]))
+        found.append((fid, "" if rel == "." else rel))
+    return found
+
+
 def cmd_rescan(cfg: Config, args: list[str]) -> int:
     api = connect(cfg)
-    for fid in folder_ids(api, args):
-        api.write(Change("POST", f"/rest/db/scan?folder={fid}", None, ""))
-        out(f" >>> folder {fid}: rescan requested")
+    for fid, sub in scan_targets(api, args):
+        q = urllib.parse.urlencode({"folder": fid, **({"sub": sub} if sub else {})})
+        api.write(Change("POST", f"/rest/db/scan?{q}", None, ""))
+        out(f" >>> folder {fid}{f': {sub}' if sub else ''}: rescan requested")
     return 0
 
 
@@ -1290,7 +1506,7 @@ def cmd_export_cert(cfg: Config) -> int:
     return 0
 
 
-DIAG: Final = ("plan", "folders", "connections", "conflicts", "errors", "localchanged", "ignores", "config",
+DIAG: Final = ("plan", "folders", "connections", "devices", "conflicts", "errors", "localchanged", "ignores", "config",
                "complete")
 
 
@@ -1325,6 +1541,8 @@ def cmd_diag(cfg: Config, args: list[str]) -> int:
             out(f"note: {n}")
     elif block == "connections":
         out(json.dumps(api.get("/rest/system/connections"), indent=1))
+    elif block == "devices":
+        out(json.dumps(api.get("/rest/stats/device"), indent=1))
     elif block == "folders":
         out(json.dumps([o for o in folders if jstr(o, "id") in ids], indent=1))
     else:
@@ -1807,7 +2025,7 @@ _{NAME.replace('-', '_')}() {{
     'disable:stop syncing a folder on this host (none: all)'
     'enable:sync it again'
     'doctor:why a folder is out of sync here'
-    'rescan:rescan a folder (none: all)'
+    'rescan:rescan a folder or a path in one (none: all)'
     'restart:restart Syncthing here'
     'web:open the Syncthing web UI'
     'check:the conditions, told through the alerts'
@@ -1911,7 +2129,11 @@ VERBS
   doctor [<FOLDER>]    why a folder is out of sync here, read-only: connection,
                        state, the files needed here and by the others, errors,
                        conflicts, ignores, disk space, clock (none: all folders)
-  rescan [<FOLDER>]    rescan a folder (none: all) -- a stale index settles
+  rescan [<FOLDER>|<PATH>]
+                       rescan a folder (none: all) -- a stale index settles;
+                       an absolute PATH: only that file or directory, in the
+                       folder holding it -- what a writer runs after a write
+                       Syncthing must see now, whatever its file watcher says
   restart              restart Syncthing here
   web                  open this host's Syncthing web UI in the default browser
   check                the conditions; each is run through ALERT_NOW at once
@@ -1947,6 +2169,9 @@ ADMIN
                        trust it on another machine
   --version            version, commit and build id
   --run-tests [<FILTER>]    the built-in tests (a stub Syncthing; nothing real)
+  --run-tests --list   the run list, one <title> TAB <its function> per test
+  --run-tests --titles <FILE>  exactly the tests whose titles FILE lists, one
+                       per line -- what my-rollout's commit gate runs
   --stamp-version      record the commit in this file (maintainer)
   -h, --help           this text
 
@@ -1965,7 +2190,9 @@ EXIT
   2 an ERROR, 70 an internal error (the trace goes to a file), 130 Ctrl-C
 
 CONFIG, first found wins
-  ${CONFIG_ENV}, --config <FILE>, then {', '.join(config_search_paths())}
+  ${CONFIG_ENV}, --config <FILE>, then
+  {chr(10).join('  ' + p for p in config_search_paths(Site('<DIR>'))).lstrip()}
+  -- <DIR>: CONFIG_SEARCH_DIR in {SITE_CONF}, when it names one
 """
 
 
@@ -2042,7 +2269,20 @@ def _main(args: list[str]) -> int:
         sys.stdout.write(version_string() + "\n")
         return 0
     if verb == "--run-tests":
-        return run_tests(vargs[0] if vargs else "")
+        if vargs[:1] == ["--list"]:
+            if len(vargs) > 1:
+                err("00078", f"--run-tests --list takes no argument, got {len(vargs) - 1}")
+            sys.stdout.write("".join(f"{title}\t{fn.__name__}\n" for title, fn in TESTS))
+            return 0
+        if vargs[:1] == ["--titles"]:
+            if len(vargs) != 2:
+                err("00078", f"--run-tests --titles takes one FILE of test titles, got {len(vargs) - 1}")
+            return run_tests_titles(vargs[1])
+        filt = vargs[0] if vargs else ""
+        places = [i for i, (title, _) in enumerate(TESTS) if filt in title]
+        if not places:
+            err("00073", f"--run-tests: no test title contains '{filt}'")
+        return run_tests(places)
     if verb == "--stamp-version":
         return stamp_version()
     if verb == "--create-config" or verb.startswith("--create-config="):
@@ -2104,15 +2344,18 @@ class Stub:
         self.folders: list[JObj] = []
         self.ignores: dict[str, list[object]] = {}
         self.state: dict[str, str] = {}
+        self.error: dict[str, str] = {}   # /rest/db/status: a folder's error text
         self.need: dict[str, int] = {}
         self.local: dict[str, int] = {}
         self.conns: dict[str, JObj] = {}
         self.dials: JObj = {}             # lastDialStatus: address -> {when, error}
+        self.seen: JObj = {}              # /rest/stats/device: device ID -> {lastSeen}
         self.gui: JObj = {"useTLS": False}
         self.needed: list[str] = []
         self.remote_needed: list[str] = []
         self.file_errors: dict[str, list[object]] = {}
         self.writes: list[tuple[str, str, object]] = []
+        self.hang = 0.0                   # >0: each request is held this long, then dropped unanswered
         self.port = 0
         self.stop: Callable[[], None] = lambda: None
 
@@ -2126,6 +2369,9 @@ class Stub:
                 pass
 
             def answer(self) -> None:
+                if stub.hang:
+                    time.sleep(stub.hang)
+                    return
                 if self.headers.get("X-API-Key") != stub.key:
                     self.send_response(403)
                     self.end_headers()
@@ -2180,6 +2426,8 @@ class Stub:
             return 200, {"version": "v2.1.5"}
         if (method, p) == ("GET", "/rest/system/connections"):
             return 200, {"connections": self.conns, "total": {}}
+        if (method, p) == ("GET", "/rest/stats/device"):
+            return 200, self.seen
         if p == "/rest/config/options":
             if method == "PATCH":
                 self.options.update(jobj(body, "test body"))
@@ -2209,7 +2457,7 @@ class Stub:
             return 200, {"ignore": self.ignores.get(fid)}
         if p == "/rest/db/status":
             return 200, {"state": self.state.get(fid, "idle"), "needBytes": self.need.get(fid, 0),
-                         "globalBytes": 4096}
+                         "globalBytes": 4096, "error": self.error.get(fid, "")}
         if p == "/rest/db/completion":
             return 200, {"completion": 100, "remoteState": "valid"}
         if p == "/rest/folder/errors":
@@ -2232,7 +2480,12 @@ class Stub:
 
 
 # Loads this file as a module and calls main() with the check's log root: the
-# seam the tests use. "boom" plants an exception nothing expects.
+# seam the tests use. "boom" plants an exception nothing expects;
+# "timeout=<S>" makes the API's timeout S seconds, so a slow Syncthing costs
+# a test S seconds, not API_TIMEOUT; "disk=<FREE>:<TOTAL>" makes every volume
+# have FREE of TOTAL bytes free, whatever the machine's own disk holds;
+# this machine is online, whatever the host's own routing and power state
+# say, unless "offline=<WHY>" takes it offline for the reason WHY.
 LOADER: Final = """\
 import sys, importlib.util, importlib.machinery
 ld = importlib.machinery.SourceFileLoader("my_syncthing", sys.argv[1])
@@ -2240,10 +2493,19 @@ spec = importlib.util.spec_from_loader("my_syncthing", ld)
 assert spec is not None
 m = importlib.util.module_from_spec(spec)
 ld.exec_module(m)
+m.offline = lambda: ""
 if sys.argv[3] == "boom":
     def boom(cfg):
         raise ZeroDivisionError("planted by the test")
     m.cmd_status = boom
+elif sys.argv[3].startswith("timeout="):
+    m.API_TIMEOUT = float(sys.argv[3][8:])
+elif sys.argv[3].startswith("disk="):
+    usage = tuple(int(x) for x in sys.argv[3][5:].split(":"))
+    m.disk_usage = lambda path: usage
+elif sys.argv[3].startswith("offline="):
+    why = sys.argv[3][8:]
+    m.offline = lambda: why
 sys.exit(m.main(sys.argv[4:], log_root=sys.argv[2]))
 """
 
@@ -2320,16 +2582,25 @@ class T:
         with open(self.p("conf"), "w") as fh:
             fh.write("".join(f"{k}={shlex.quote(v)}\n" for k, v in c.items() if v != "" or k == "ALERT_LATER"))
 
-    def proc(self, args: Sequence[str], boom: bool = False, script: str = "") -> subprocess.Popen[bytes]:
+    def proc(self, args: Sequence[str], plant: str = "-", script: str = "") -> subprocess.Popen[bytes]:
+        """PLANT: what LOADER plants -- "boom", "timeout=<S>", "disk=<FREE>:<TOTAL>", "offline=<WHY>",
+        or "-" for nothing.
+        The run is `python3 <loader file> ...`, never `-c`, and keeps PATH and MY_ROLLOUT_REACH*: a suite
+        my-rollout records then counts what the tool ran here toward the test running."""
         env = {"PATH": self.p("bin") + os.pathsep + os.environ.get("PATH", ""), "HOME": self.p("home"),
                "USER": this_user(), "LINKS": self.p("links"), CONFIG_ENV: self.p("conf")}
+        env.update({k: v for k, v in os.environ.items() if k.startswith("MY_ROLLOUT_REACH")})
+        loader = self.p("loader.py")
+        if not os.path.exists(loader):
+            with open(loader, "w") as fh:
+                fh.write(LOADER)
         return subprocess.Popen(
-            [sys.executable, "-I", "-S", "-B", "-c", LOADER, script or os.path.realpath(__file__), self.p("log"),
-             "boom" if boom else "-", *args],
+            [sys.executable, "-I", "-S", "-B", loader, script or os.path.realpath(__file__), self.p("log"),
+             plant, *args],
             cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
 
-    def run(self, *args: str, boom: bool = False, script: str = "") -> tuple[int, str, str]:
-        p = self.proc(args, boom, script)
+    def run(self, *args: str, plant: str = "-", script: str = "") -> tuple[int, str, str]:
+        p = self.proc(args, plant, script)
         o, e = p.communicate()
         return p.returncode, o.decode(errors="replace"), e.decode(errors="replace")
 
@@ -2373,17 +2644,37 @@ def t_config(t: T) -> None:
 
 
 def t_config_offer(t: T) -> None:
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": t.p("home"), "USER": this_user(), "LINKS": t.p("links")}
-    p = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", LOADER, os.path.realpath(__file__), t.p("log"),
-                        "-", "status"], env=env, capture_output=True, text=True)
-    search = [f"{t.p('links')}/default/{NAME}.conf", f"{t.p('links')}/default/{NAME}",
-              f"{t.p('home')}/.{NAME}.conf", f"/etc/{NAME}.conf", f"/usr/local/etc/{NAME}.conf"]
-    offered = re.findall(r"--create-config > (\S+)", p.stderr)
-    if os.path.exists(f"/etc/{NAME}.conf") or os.path.exists(f"/usr/local/etc/{NAME}.conf"):
-        t.ok("(a real config exists on this machine: the offer is not reachable here)")
-        return
-    t.is_("no config: rc 2 and an offer", (p.returncode, len(offered) > 0), (2, True))
-    t.is_("...every offered path is one the search reads", [x for x in offered if x not in search], [])
+    linked, local = t.p("linked"), t.p("local")
+
+    def site_file(text: str) -> str:
+        with open(t.p("site.conf"), "w") as fh:
+            fh.write(text)
+        return t.p("site.conf")
+
+    def code(path: str) -> str:
+        try:
+            read_site(path)
+            return ""
+        except Err as e:
+            return e.code
+    site = read_site(site_file(f'# the site\nCONFIG_SEARCH_DIR="{linked}"\nCONFIG_OFFER_DIR="{local}"\n'
+                               'CONFIG_OFFER_NOTE="this machine only"\n'))
+    search = config_search_paths(site)
+    t.is_("site file: its search directory first, both names", search[:2],
+          [f"{linked}/{NAME}.conf", f"{linked}/{NAME}"])
+    offer = config_offer(site, search)
+    t.is_("offer: the offer directory first, its note beside it", offer.splitlines()[0],
+          f"        > {NAME} --create-config > {local}/{NAME}.conf   (this machine only)")
+    t.is_("...never the search directory (it holds links)", linked in offer, False)
+    t.is_("...every other offered path is one the search reads",
+          [x for x in re.findall(r"--create-config > (\S+)", offer)[1:] if x not in search], [])
+    t.is_("no site file: no site directory searched",
+          config_search_paths(read_site(t.p("no-site.conf"))),
+          [os.path.expanduser(f"~/.{NAME}.conf"), f"/etc/{NAME}.conf", f"/usr/local/etc/{NAME}.conf"])
+    os.symlink(t.p("nowhere"), t.p("dangling.conf"))
+    t.is_("site file a link to nothing: ERROR 00081, not the neutral values", code(t.p("dangling.conf")), "00081")
+    t.is_("a line with a $: ERROR 00082 -- read, never run", code(site_file('CONFIG_SEARCH_DIR="$HOME/x"\n')),
+          "00082")
 
 
 def t_install(t: T) -> None:
@@ -2487,11 +2778,42 @@ def t_status(t: T) -> None:
     t.stub.dials = {"tcp://198.51.100.7:22000": {"when": "2026-10-28T15:47:50Z", "error": "read tcp: i/o timeout"}}
     rc, o, e = t.run("status")
     t.is_("...dialled: what Syncthing DID dial and its error -- not the config's address",
-          ("    > hub hubx: NOT connected [tcp://198.51.100.7:22000: read tcp: i/o timeout]" in o,
+          ("    > hub hubx: NOT connected, never seen [tcp://198.51.100.7:22000: read tcp: i/o timeout]" in o,
            "hub hubx not connected [tcp://198.51.100.7:22000: read tcp: i/o timeout]" in e, "192.0.2.1" in o + e),
           (True, True, False))
     rc, o, e = t.run("-Q", "status")
     t.is_("-Q: nothing on stdout, the condition still on stderr", (rc, o, "!!! hub-unreachable" in e), (1, "", True))
+
+
+def t_last_seen(t: T) -> None:
+    t.run("--install")
+    seen = {"lastSeen": "2026-11-19T20:31:07.123456+01:00", "lastConnectionDurationS": 14094.5}
+    t.stub.seen = {ID_HUB: seen}
+    o = t.run("status")[1]
+    t.has("a peer, its hub gone: when Syncthing last saw it, beside NOT connected", o,
+          "    > hub hubx: NOT connected, last seen 2026-11-19 20:31 [no dial yet]")
+    t.has("doctor says the same of each device of the folder", t.run("doctor")[1],
+          "    > hubx [HUBHUBH]: NOT connected, last seen 2026-11-19 20:31")
+    t.stub.seen = {ID_HUB: {"lastSeen": "1970-01-01T01:00:00+01:00", "lastConnectionDurationS": 0}}
+    t.has("a device Syncthing never saw (its lastSeen 1970): never seen, no date", t.run("status")[1],
+          "    > hub hubx: NOT connected, never seen [no dial yet]")
+    t.hub_up()
+    t.stub.seen = {ID_HUB: seen}
+    o = t.run("status")[1]
+    t.is_("connected: since when, and no older last-seen beside it",
+          ("    > hub hubx: connected via 192.0.2.1:22000 since 2026-10-26 08:29 [tcp-client]\n" in o,
+           "last seen" in o), (True, False))
+    t.stub.folders = []
+    t.conf(HUB=t.host, **{f"DEVICE_{t.host}": ID_ME, "DEVICE_peerx": ID_HUB, "DEVICE_peery": ID_OTHER,
+                          "FOLDER_data": f"{t.p('data')} hosts={t.host},peerx,peery"})
+    t.run("--install")
+    t.hub_up(False)
+    o = t.run("status")[1]
+    t.is_("the hub: each device with its own last-seen time",
+          ("   > peerx: NOT connected, last seen 2026-11-19 20:31\n" in o,
+           "   > peery: NOT connected, never seen\n" in o), (True, True))
+    rc, o, _ = t.run("diag", "devices")
+    t.is_("diag devices: Syncthing's own record, raw", (rc, json.loads(o)), (0, t.stub.seen))
 
 
 def t_conflicts(t: T) -> None:
@@ -2568,6 +2890,126 @@ def t_alerts(t: T) -> None:
     t.is_("...once", len(t.alerts()), 3)
 
 
+def t_no_route(t: T) -> None:
+    """The two real errors: a laptop's dark wake (EADDRNOTAVAIL, 'can't assign requested address')
+    is offline; a sandbox refusing the socket (EPERM, seen on the hub 2026-12-04) is not."""
+    real = socket.socket
+
+    def refusing(code: int) -> Callable[..., object]:
+        class Refused:
+            def __init__(self, *_: object) -> None:
+                pass
+
+            def __enter__(self) -> Refused:
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                pass
+
+            def connect(self, _addr: object) -> None:
+                raise OSError(code, os.strerror(code))
+        return Refused
+    try:
+        setattr(socket, "socket", refusing(errno.EADDRNOTAVAIL))
+        t.is_("no address: offline, says why", network_down(), os.strerror(errno.EADDRNOTAVAIL))
+        setattr(socket, "socket", refusing(errno.EPERM))
+        t.is_("a sandbox's refusal: not offline", network_down(), "")
+    finally:
+        setattr(socket, "socket", real)
+
+
+def t_dark_wake(t: T) -> None:
+    """The real case: a laptop slept on battery 2026-12-04 20:06-23:42, a DarkWake every ~16 min
+    with TCPKeepAlive=active -- a route, so the no-route test said online -- and mailed
+    hub-unreachable 'lookup hub.example.org: no such host' 2026-12-05 20:16."""
+    g = globals()
+    saved = (g["run"], g["ON_MAC"], g["network_down"], shutil.which)
+
+    def pmset(stdout: str, rc: int = 0) -> Callable[..., subprocess.CompletedProcess[str]]:
+        def fake(cmd: Sequence[str], *_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(list(cmd), rc, stdout, "")
+        return fake
+
+    def which(name: str) -> str:
+        return f"/usr/bin/{name}"
+    try:
+        g["ON_MAC"], g["network_down"] = True, (lambda: "")
+        setattr(shutil, "which", which)
+        g["run"] = pmset("Current System Capabilities are: CPU Network \nCurrent Power State: 4\n")
+        t.is_("a dark wake with a route: offline, says why", offline(), "dark wake (pmset: CPU Network)")
+        g["run"] = pmset("Current System Capabilities are: CPU Graphics Audio Network \n")
+        t.is_("awake for a user: online", offline(), "")
+        g["run"] = pmset("", rc=1)
+        t.is_("pmset says nothing: online, no guess", offline(), "")
+    finally:
+        g["run"], g["ON_MAC"], g["network_down"] = saved[0], saved[1], saved[2]
+        setattr(shutil, "which", saved[3])
+
+
+def t_offline(t: T) -> None:
+    """The real case: a laptop slept on battery 2026-12-04 02:22-09:09; its dark wakes ran `check`
+    without a network ('read: can't assign requested address' at 02:20), told hub-unreachable
+    'lookup hub.example.org: no such host' at 02:39 and mailed it at 03:09, sent at 09:13."""
+    t.run("--install")
+    t.hub_up(False)
+    rc, o, e = t.run("check", plant="offline=Network is unreachable")
+    t.is_("this Mac offline: no hub-unreachable, nothing told", (rc, e, len(t.alerts())), (0, "", 0))
+    rc, o, _ = t.run("status", plant="offline=Network is unreachable")
+    t.has("status names why", o, " -- this Mac is offline [Network is unreachable]")
+    t.run("check")
+    t.is_("back online, the hub still away: told", [a.split("|")[1] for a in t.alerts()],
+          [f"{NAME} {t.host}: hub-unreachable"])
+    rc, _, _ = t.run("check", plant="offline=Network is unreachable")
+    t.is_("offline again: forgotten, no false 'cleared'", (rc, len(t.alerts())), (0, 1))
+    with open(t.p("state", "state.json")) as fh:
+        st = cast(dict[str, dict[str, object]], json.load(fh))
+    t.is_("...its clock starts afresh once back", "hub-unreachable" in st["conditions"], False)
+
+
+def t_disk_low(t: T) -> None:
+    """The real case: a hub's volume fell to 1.60 % free, below the 2 % Syncthing keeps for its
+    database; Syncthing stopped its folders, and nothing had said so while there was still room."""
+    t.run("--install")
+    t.hub_up()
+    t.stub.options["minHomeDiskFree"] = {"value": 2, "unit": "%"}
+    t.stub.folder("data")["minDiskFree"] = {"value": 1, "unit": "%"}
+    tb = 1000 ** 4
+    rc, _, e = t.run("check", plant=f"disk={tb * 63 // 1000}:{tb}")
+    t.is_("6.3 % free, floors 2 % and 1 %: healthy, nothing told", (rc, e, t.alerts()), (0, "", [""][:0]))
+    rc, _, e = t.run("check", plant=f"disk={tb * 24 // 1000}:{tb}")
+    t.is_("2.40 % free -- still ABOVE the database's 2 % floor: disk-low already, rc 1, with the raw values",
+          (rc, e), (1, f"!!! disk-low: the database ({t.p('st')}): 2.40 % free [24.0 GB of 1.0 TB] -- near "
+                       f"Syncthing's floor 2 %, below which it stops syncing (told below 2 x the floor)\n"))
+    t.is_("...told through ALERT_NOW", [a.split("|")[1] for a in t.alerts()], [f"{NAME} {t.host}: disk-low"])
+    t.stub.state["data"] = "error"
+    t.stub.error["data"] = ("insufficient space on disk for database (/home/x/Syncthing/index-v2): "
+                            "current 1.60 % < required 2 %")
+    rc, _, e = t.run("check", plant=f"disk={tb * 16 // 1000}:{tb}")
+    t.is_("1.60 % free against the required 2 %: rc 1", rc, 1)
+    t.has("...the database BELOW its floor", e, f"!!! disk-low: the database ({t.p('st')}): 1.60 % free "
+          f"[16.0 GB of 1.0 TB] -- BELOW Syncthing's floor 2 %, below which it stops syncing")
+    t.has("...the folder's volume near its own, 1 %", e, f"!!! disk-low: folder data ({t.p('data')}): 1.60 % free "
+          f"[16.0 GB of 1.0 TB] -- near Syncthing's floor 1 %")
+    t.has("...and folder-error says Syncthing's own error text", e, "!!! folder-error: data: 1 error(s), state error: "
+          "insufficient space on disk for database (/home/x/Syncthing/index-v2): current 1.60 % < required 2 % "
+          f"(`{NAME} diag errors`)")
+    t.stub.state["data"] = "idle"
+    t.stub.folder("data")["minDiskFree"] = {"value": 10, "unit": "GB"}
+    rc, _, e = t.run("status", plant=f"disk={tb * 16 // 1000}:{tb}")
+    t.has("a floor in bytes: 16 GB free is near 10 GB", e, "!!! disk-low: folder data (" + t.p("data") + "): 1.60 % "
+          "free [16.0 GB of 1.0 TB] -- near Syncthing's floor 10 GB")
+    t.stub.folder("data")["paused"] = True
+    t.conf(DISK_LOW_FACTOR="1")
+    rc, _, e = t.run("status", plant=f"disk={tb * 24 // 1000}:{tb}")
+    t.is_("DISK_LOW_FACTOR=1: nothing above the floor; a paused folder's volume is not asked", (rc, e), (0, ""))
+    t.conf(CONDITIONS="folder-error")
+    rc, _, e = t.run("status", plant=f"disk={tb * 16 // 1000}:{tb}")
+    t.is_("CONDITIONS without disk-low: not told", (rc, e), (0, ""))
+    t.conf(DISK_LOW_FACTOR="0.5")
+    rc, _, e = t.run("status")
+    t.is_("DISK_LOW_FACTOR below 1: refused", (rc, e.startswith("ERROR 00077")), (2, True))
+
+
 def t_state_mode(t: T) -> None:
     t.run("--install")
     t.run("check")
@@ -2613,6 +3055,43 @@ def t_not_running(t: T) -> None:
     t.has("no Syncthing config: the condition names --install", t.run("status")[2], f"`{NAME} --install`")
 
 
+def t_slow(t: T) -> None:
+    t.run("--install")
+    t.hub_up()
+    t.stub.stop()
+    rc, _, e = t.run("check")
+    t.is_("refused: not-running at once, rc 1, ALERT_NOW", (rc, [a.split("|")[1] for a in t.alerts()]),
+          (1, [f"{NAME} {t.host}: not-running"]))
+    t.stub.start()
+    t.gui(t.stub.port)
+    t.run("check")
+    t.is_("...cleared", t.alerts()[-1].split("|")[1], f"{NAME} {t.host}: not-running cleared")
+    n = len(t.alerts())
+    t.stub.hang = 3
+    rc, _, e = t.run("check", plant="timeout=1")
+    t.is_("one slow answer: no condition yet, rc 0, no alert", (rc, e, len(t.alerts())), (0, "", n))
+    t.stub.hang = 0
+    rc, _, _ = t.run("check")
+    t.is_("...fine on the next check: nothing told, not even 'cleared'", (rc, len(t.alerts())), (0, n))
+    t.stub.hang = 3
+    t.run("check", plant="timeout=1")
+    path = t.p("state", "state.json")
+    with open(path) as fh:
+        st = json.load(fh)
+    st["conditions"]["not-answering"]["first"] -= 5 * 60    # the next check, CHECK_INTERVAL later
+    with open(path, "w") as fh:
+        json.dump(st, fh)
+    rc, _, e = t.run("check", plant="timeout=1")
+    # 2026-12-07 14:52, the hub: mailed 'my-syncthing <hub>: not-running' while Syncthing was up 1d 14h, starved
+    t.is_("slow on the next check too: not-answering, never not-running, rc 1, ALERT_NOW once",
+          (rc, len(t.alerts()), t.alerts()[-1].split("|")[1]), (1, n + 1, f"{NAME} {t.host}: not-answering"))
+    t.has("...the alert says it did not answer in time", t.alerts()[-1], "does not answer within 1s")
+    rc, o, e = t.run("status", plant="timeout=1")
+    t.is_("status when slow: the condition at once, rc 1", (rc, "!!! not-answering: Syncthing does not answer "
+                                                                 "within 1s" in e), (1, True))
+    t.has("...and says it is there but slow", o, "Syncthing NOT answering in time")
+
+
 def t_interrupt(t: T) -> None:
     t.run("--install")
     pid = t.p("alert.pid")
@@ -2636,7 +3115,7 @@ def t_interrupt(t: T) -> None:
 
 
 def t_unexpected(t: T) -> None:
-    rc, _, e = t.run("status", boom=True)
+    rc, _, e = t.run("status", plant="boom")
     t.is_("an unexpected error: rc 70, one line", (rc, len(e.splitlines()), "internal error" in e), (70, 1, True))
     t.is_("...the trace in the log directory", os.path.isfile(t.p("log", f"{NAME}.trace")), True)
 
@@ -2696,17 +3175,17 @@ def t_sync_user_home(t: T) -> None:
 
 
 def t_firewall(t: T) -> None:
-    t.conf(HUB_ADDRESSES="tcp://hub.example.org:18229 tcp://192.0.2.1:22000 quic://hub.example.org:18229")
+    t.conf(HUB_ADDRESSES="tcp://hub.example.org:22001 tcp://192.0.2.1:22000 quic://hub.example.org:22001")
     cfg = read_config(t.p("conf"))
     rules, left = firewall_rules(cfg, "hubx", "/x/syncthing")
     t.is_("the hub: any incoming connection to its syncthing, nothing outgoing", (rules, left),
           ([["allow", "/x/syncthing", "any", "--incoming", "--port", "any", "--owner", "anyone"]], list[str]()))
     rules, left = firewall_rules(cfg, t.host, "/x/syncthing")
     t.is_("a peer: outgoing to the hub's name and port, nothing incoming",
-          rules, [["allow", "/x/syncthing", "hub.example.org", "--host", "--port", "18229", "--owner", "anyone"]])
+          rules, [["allow", "/x/syncthing", "hub.example.org", "--host", "--port", "22001", "--owner", "anyone"]])
     t.is_("...an IP and a quic address named as not covered", left,
-          ["tcp://192.0.2.1:22000", "quic://hub.example.org:18229"])
-    t.conf(HUB_ADDRESSES="tcp://hub.example.org:18229", SYNC_USER="someone")
+          ["tcp://192.0.2.1:22000", "quic://hub.example.org:22001"])
+    t.conf(HUB_ADDRESSES="tcp://hub.example.org:22001", SYNC_USER="someone")
     by_user = read_config(t.p("conf"))
     owners = [r[-2:] for h in ("hubx", t.host) for r in firewall_rules(by_user, h, "/x/syncthing")[0]]
     t.is_("with SYNC_USER: owned by who runs Syncthing, as Little Snitch's alert writes it",
@@ -2807,7 +3286,7 @@ def t_cert_denied(t: T) -> None:
     t.conf(GUI_TLS="yes")
     t.run("--install")                     # the certificate made, trusted, Syncthing restarted
     os.remove(t.p("trusted"))              # ...and the trust gone again: only the trust is left to do
-    open(t.p("deny"), "w").close()         # macOS refuses it, as under my-rollout on ada
+    open(t.p("deny"), "w").close()         # macOS refuses it, as in a run with nobody at the screen
     rc, o, e = t.run("--install")
     t.is_("the trust refused: rc 1, the WARNING, and NOT counted as made",
           (rc, "WARNING: the web UI certificate is not trusted" in e, "change(s) made" in o,
@@ -2823,7 +3302,7 @@ def t_cert_denied(t: T) -> None:
 
 def t_launchd_reload(t: T) -> None:
     # launchd lets go of a booted-out service a moment AFTER bootout returns; a
-    # bootstrap in that moment fails with rc 5 (ada, 2026-10-28: the service was
+    # bootstrap in that moment fails with rc 5 (seen 2026-10-28: the service was
     # left unloaded, Syncthing down)
     loaded = shlex.quote(t.p("loaded"))
     open(t.p("loaded"), "w").close()
@@ -2849,12 +3328,12 @@ def t_launchd_reload(t: T) -> None:
 def t_api_pinned(t: T) -> None:
     # the web UI's certificate is trusted by being EXACTLY the one in https-cert.pem -- never
     # as a trust anchor: Apple's python (LibreSSL 2.8.3) refuses Syncthing's own certificate
-    # that way ("unable to get local issuer certificate", horse 2026-10-28 22:32)
+    # that way ("unable to get local issuer certificate", seen 2026-10-28)
     import threading
     def cert(name: str, *extra: str) -> tuple[str, str]:
         c, k = t.p(f"{name}.pem"), t.p(f"{name}.key")
         p = subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-                            "-pkeyopt", "ec_param_enc:named_curve", "-nodes", "-subj", "/CN=horse",
+                            "-pkeyopt", "ec_param_enc:named_curve", "-nodes", "-subj", "/CN=peer",
                             "-addext", "keyUsage=critical,digitalSignature", "-addext",
                             "basicConstraints=critical,CA:FALSE", *extra, "-keyout", k, "-out", c],
                            capture_output=True, text=True)
@@ -2907,7 +3386,7 @@ def t_api_pinned(t: T) -> None:
 def t_gui_cert_named_curve(t: T) -> None:
     # macOS's own openssl (LibreSSL) writes an EC key with EXPLICIT curve parameters unless told
     # otherwise; Syncthing (Go) refuses that key ("x509: invalid ECDSA parameters") and replaces the
-    # certificate with one of its own -- horse, 2026-10-28 21:03, where --install ran on that openssl
+    # certificate with one of its own -- seen 2026-10-28, where --install ran on that openssl
     libre = "/usr/bin/openssl"
     if not os.path.exists(libre) or "LibreSSL" not in subprocess.run([libre, "version"], capture_output=True,
                                                                     text=True).stdout:
@@ -2957,6 +3436,24 @@ def t_rescan_restart(t: T) -> None:
     rc, o, _ = t.run("rescan")
     t.is_("rescan: a scan requested per folder", (rc, [w[:2] for w in t.stub.writes[n:]]),
           (0, [("POST", "/rest/db/scan?folder=data")]))
+    # a file another program wrote reached the hub's own index only 27 minutes later: its writer asks for the scan
+    os.makedirs(t.p("data", ",state", "writer"))
+    tick = t.p("data", ",state", "writer", "last.txt")
+    with open(tick, "w") as fh:
+        fh.write("2026-11-30_2231.58\n")
+    n = len(t.stub.writes)
+    rc, o, _ = t.run("rescan", tick)
+    t.is_("rescan <PATH>: only that path, in the folder holding it", (rc, [w[:2] for w in t.stub.writes[n:]], o),
+          (0, [("POST", "/rest/db/scan?folder=data&sub=%2Cstate%2Fwriter%2Flast.txt")],
+           " >>> folder data: ,state/writer/last.txt: rescan requested\n"))
+    n = len(t.stub.writes)
+    rc, _, _ = t.run("rescan", t.p("data") + "/")
+    t.is_("...the folder's root: the whole folder", (rc, [w[:2] for w in t.stub.writes[n:]]),
+          (0, [("POST", "/rest/db/scan?folder=data")]))
+    n = len(t.stub.writes)
+    rc, _, e = t.run("rescan", t.p("home"))
+    t.is_("...a path in no folder: rc 2, nothing scanned, the folders named",
+          (rc, len(t.stub.writes) - n, f"data ({os.path.realpath(t.p('data'))})" in e), (2, 0, True))
     n = len(t.stub.writes)
     rc, o, _ = t.run("restart")
     t.is_("restart: requested, waited for", (rc, [w[:2] for w in t.stub.writes[n:]],
@@ -3003,21 +3500,78 @@ def t_version_owner(t: T) -> None:
         "--version", script=os.path.join(repo, NAME))[1], "(foreign-tag-0-g")
 
 
+def t_suite_guard(t: T) -> None:
+    with open(os.path.realpath(__file__)) as fh:
+        defs: list[str] = re.findall(r"^def (t_\w+)\(", fh.read(), flags=re.M)
+    listed = [fn.__name__ for _, fn in TESTS]
+    titles = [title for title, _ in TESTS]
+    t.is_("the suite: no test function defined twice (the later one silently replaces the first)",
+          sorted({d for d in defs if defs.count(d) > 1}), [])
+    t.is_("...every one in the run list, exactly once",
+          (sorted(set(defs) - set(listed)), sorted({x for x in listed if listed.count(x) > 1})), (list[str](), list[str]()))
+    t.is_("...every title unique -- --titles picks by title", sorted({x for x in titles if titles.count(x) > 1}), [])
+
+
+def t_runner(t: T) -> None:
+    rc, o, _ = t.run("--run-tests", "--list")
+    t.is_("--run-tests --list: one '<title> TAB <function>' per test, nothing run",
+          (rc, o.splitlines()[:1], len(o.splitlines())),
+          (0, [f"{TESTS[0][0]}\t{TESTS[0][1].__name__}"], len(TESTS)))
+    titles = t.p("titles")
+    with open(titles, "w") as fh:
+        fh.write("no test has this title\n")
+    rc, o, _ = t.run("--run-tests", "--titles", titles)
+    t.is_("ADVERSARIAL: --titles naming a title no test has: the plan 0, said, the run FAILS",
+          (rc, o.startswith("1..0\n"), " >>> --titles: 1 title(s) name no test of the run list -- "
+           "'no test has this title'" in o), (1, True, True))
+    with open(titles, "w") as fh:
+        fh.write("")
+    rc, o, _ = t.run("--run-tests", "--titles", titles)
+    t.is_("--titles with an empty FILE: the plan 0, rc 0", (rc, o.startswith("1..0\n")), (0, True))
+    rc, _, e = t.run("--run-tests", "--titles", t.p("nope"))
+    t.is_("--titles with a FILE that is not there: rc 2, named", (rc, e.startswith("ERROR 00079")), (2, True))
+
+
+def t_reach_child(t: T) -> None:
+    """my-rollout records a test's subprocess only when it starts as `python3 <script>` (not -c) and keeps
+    MY_ROLLOUT_REACH*: most tests reach the tool only through T.run."""
+    probe = t.p("probe")
+    with open(probe, "w") as fh:
+        fh.write("import os, sys\n\ndef main(args, log_root):\n"
+                 "    print(os.path.basename(sys.argv[0]), os.environ.get('MY_ROLLOUT_REACH_PROBE'))\n"
+                 "    return 0\n")
+    os.environ["MY_ROLLOUT_REACH_PROBE"] = "kept"
+    try:
+        rc, o, e = t.run(script=probe)
+    finally:
+        del os.environ["MY_ROLLOUT_REACH_PROBE"]
+    t.is_("T.run: a script file, not -c, and MY_ROLLOUT_REACH* kept", (rc, o, e), (0, "loader.py kept\n", ""))
+
+
 TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
+    ("the suite: every test function in the run list once, every title unique", t_suite_guard),
+    ("--run-tests --list and --titles: the runner my-rollout's commit gate calls", t_runner),
+    ("T.run starts the tool as my-rollout's recorder can watch it", t_reach_child),
     ("config: --create-config, bad lines, a missing file", t_config),
-    ("config: none found -- the offer names only searched paths", t_config_offer),
+    ("config: the site file's search and offer directories, read never run", t_config_offer),
     ("--install: settings, devices, folder, ignores; the second run changes nothing", t_install),
     ("--install: receive-only until scanned and nothing differs", t_receiveonly),
     ("--install: an unknown host introduces itself", t_unknown_host),
     ("status: facts, raw values, the usage, -V, -Q", t_status),
+    ("last seen: a device not connected says when it last was", t_last_seen),
     ("conflict files: counted, .stversions left out", t_conflicts),
     ("disable / enable: one folder, all; --install leaves them", t_disable),
     ("check: drift", t_drift),
     ("check: grace, alert now, later once, cleared", t_alerts),
+    ("check: this Mac offline tells no hub-unreachable", t_offline),
+    ("check: offline only on no route, not on a refused socket", t_no_route),
+    ("check: a dark wake is offline, even with a route", t_dark_wake),
+    ("check: disk-low before Syncthing's floor, the folder's error text", t_disk_low),
     ("state.json: a new one takes the umask, a rewrite keeps its mode", t_state_mode),
     ("--test-mail", t_test_mail),
     ("-S changes nothing", t_simulate),
     ("Syncthing not running", t_not_running),
+    ("check: a slow Syncthing counts only when the next check finds it slow too", t_slow),
     ("Ctrl-C: rc 130, one line", t_interrupt),
     ("an unexpected error: rc 70, the trace in a file", t_unexpected),
     ("--install: a folder at another path is refused", t_path_refused),
@@ -3040,31 +3594,58 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
 )
 
 
-RT_PICK: Final = "MY_SYNCTHING_TEST_PICK"   # set in a block's process: the places of its tests
+RT_PICK: Final = "MY_SYNCTHING_TEST_PICK"   # set in a block's process: its tests, `<K>:<place in TESTS>,...`
 
 
-def run_tests(filt: str) -> int:
+def run_tests_titles(path: str) -> int:
+    """`--run-tests --titles FILE`: exactly the tests whose titles FILE lists, one
+    per line, as --run-tests runs them. A title the run list does not hold is
+    said, and the run fails: a gate never passes on a test it did not run."""
+    try:
+        with open(path, errors="replace") as fh:
+            want = [ln.rstrip("\n") for ln in fh if ln.strip()]
+    except OSError as e:
+        err("00079", f"--run-tests --titles: '{path}' cannot be read ({e.strerror}) -- name a file of test "
+                     f"titles, one per line")
+    place = {title: i for i, (title, _) in reversed(list(enumerate(TESTS)))}
+    unknown = [x for x in want if x not in place]
+    rc = run_tests(list(dict.fromkeys(place[x] for x in want if x in place)))
+    if unknown:
+        sys.stdout.write(f" >>> --titles: {len(unknown)} title(s) name no test of the run list -- "
+                         f"{'; '.join(repr(x) for x in unknown[:3])}\n")
+        return 1
+    return rc
+
+
+def run_tests(places: list[int]) -> int:
     """TAP: the plan first, then `ok K - title` / `not ok K - title` as each test
-    ends. The selected tests are dealt round-robin into BLOCKS run in parallel,
-    one process and temp root each; a test keeps its number from the list, so
-    the TAP lines say the same in any order. They stream as they come; the rest
-    of a block's output is printed in ONE piece when it ends."""
-    sel = [(title, fn) for title, fn in TESTS if filt in title]
-    if not sel:
-        err("00073", f"--run-tests: no test title contains '{filt}'")
+    ends, K its number in the selection PLACES (places in TESTS). The tests are
+    dealt round-robin into BLOCKS run in parallel, one process and temp root
+    each; a test keeps its number, so the TAP lines say the same in any order.
+    They stream as they come; the rest of a block's output is printed in ONE
+    piece when it ends."""
     # A suite started in the background by a non-interactive shell inherits
     # SIGINT IGNORED, and so would every tool run it starts: the Ctrl-C test
     # then waits out its slow alert. Restore the default for this process --
     # the runs it starts get SIGINT back as Python's Ctrl-C.
     signal.signal(signal.SIGINT, signal.default_int_handler)
+    # main() gives SIGPIPE its default back, so a run piped into `head` ends
+    # quietly. The tests serve HTTP and TLS in this very process: a client that
+    # hangs up on such a server (a refused certificate) would then kill the
+    # whole block, silently. Here a hang-up is an EPIPE the server handles.
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     if RT_PICK in os.environ:
-        return run_block(sel, [int(x) for x in os.environ[RT_PICK].split(",")])
+        return run_block([(int(k), int(i)) for k, i in (x.split(":") for x in os.environ[RT_PICK].split(","))])
     import threading
-    sys.stdout.write(f"1..{len(sel)}\n")
+    sys.stdout.write(f"1..{len(places)}\n")
     sys.stdout.flush()
-    nblk = max(1, min(len(sel), os.cpu_count() or 2))
-    picks = [",".join(str(j) for j in range(b, len(sel), nblk)) for b in range(nblk)]
-    procs = [subprocess.Popen([sys.executable, "-I", "-S", "-B", os.path.realpath(__file__), "--run-tests", filt],
+    v = sys.version_info
+    if not places:
+        sys.stdout.write(f" >>> self-test (python {v.major}.{v.minor}.{v.micro}): 0 passed, 0 failed [0 test(s)]\n")
+        return 0
+    nblk = max(1, min(len(places), os.cpu_count() or 2))
+    picks = [",".join(f"{j + 1}:{places[j]}" for j in range(b, len(places), nblk)) for b in range(nblk)]
+    procs = [subprocess.Popen([sys.executable, "-I", "-S", "-B", os.path.realpath(__file__), "--run-tests"],
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               env={**os.environ, RT_PICK: pick}, text=True) for pick in picks]
     lock = threading.Lock()
@@ -3095,19 +3676,18 @@ def run_tests(filt: str) -> int:
             failed += 1
         else:
             passed, failed = passed + int(m.group(1)), failed + int(m.group(2))
-    v = sys.version_info
     sys.stdout.write(f" >>> self-test (python {v.major}.{v.minor}.{v.micro}): {passed} passed, {failed} failed "
-                     f"[{len(sel)} test(s) in {nblk} block(s)]\n")
+                     f"[{len(places)} test(s) in {nblk} block(s)]\n")
     return 0 if failed == 0 else 1
 
 
-def run_block(sel: list[tuple[str, Callable[[T], None]]], places: list[int]) -> int:
-    """One block: the tests at PLACES of the selection, in a temp root of its own."""
+def run_block(picks: list[tuple[int, int]]) -> int:
+    """One block: each (K, place in TESTS) of PICKS as test number K, in a temp root of its own."""
     top = os.path.realpath(tempfile.mkdtemp(prefix=f"{NAME}-tests."))
     t = T()
     try:
-        for j in places:
-            k, (title, fn) = j + 1, sel[j]
+        for k, i in picks:
+            title, fn = TESTS[i]
             sys.stdout.write(f"== {title}\n")
             bad = t.failed
             t.setup(os.path.join(top, str(k)))

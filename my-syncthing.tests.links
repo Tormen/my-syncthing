@@ -1,0 +1,10 @@
+# my-rollout --run-tests --changed: a test tied to a definition it depends on without naming it
+# <definition> TAB <test title> TAB <the case> -- see README.md, "Tests"
+# Every test runs the tool as a program (T.run): it names none of what the tool calls inside. A failure
+# the gate's subset missed is bisected and linked here by my-rollout itself.
+launcher	--help, a dashed verb, --version, SYNC_USER	2026-12-06 -- the dispatch and option parsing: runs the tool as a program
+launcher	--run-tests --list and --titles: the runner my-rollout's commit gate calls	2026-12-06 -- the dispatch and option parsing: runs the tool as a program
+_main	--help, a dashed verb, --version, SYNC_USER	2026-12-06 -- the dispatch: runs the tool as a program
+_main	--run-tests --list and --titles: the runner my-rollout's commit gate calls	2026-12-06 -- the dispatch: runs the tool as a program
+run_tests	--run-tests --list and --titles: the runner my-rollout's commit gate calls	2026-12-06 -- runs the runner as a program
+run_block	--run-tests --list and --titles: the runner my-rollout's commit gate calls	2026-12-06 -- runs the runner as a program

@@ -28,12 +28,12 @@ Python 3.9+, standard library only. macOS and Linux.
     my-syncthing disable [<FOLDER>] stop syncing a folder on THIS host (none: all folders)
     my-syncthing enable [<FOLDER>]  sync it again
     my-syncthing doctor [<FOLDER>]  why a folder is out of sync here (read-only)
-    my-syncthing rescan [<FOLDER>]  rescan a folder (none: all)
+    my-syncthing rescan [<FOLDER>|<PATH>]  rescan a folder (none: all), or one path in it
     my-syncthing restart            restart Syncthing here
     my-syncthing web                open this host's Syncthing web UI in the default browser
     my-syncthing check              the conditions, told through the alerts
-    my-syncthing diag [<BLOCK>]     plan, folders, connections, conflicts, errors,
-                                    localchanged, ignores, config
+    my-syncthing diag [<BLOCK>]     plan, folders, connections, devices, conflicts,
+                                    errors, localchanged, ignores, config
     my-syncthing --install          this host as the config says
     my-syncthing --uninstall        its service and check agent (data and identity stay)
 
@@ -47,6 +47,11 @@ changed), 2 an error.
 
 Whoever runs it -- root too -- reads the Syncthing of `SYNC_USER` (its home's
 `Library/Application Support/Syncthing`), never one of its own.
+
+Every run as a non-root user, a read-only verb's too, keeps the tool's zsh
+completion current: it writes `~/.zsh/completions/_my-syncthing` when that
+differs (then removes `~/.zcompdump*`, so zsh loads it), and once adds the
+line `fpath=(~/.zsh/completions $fpath)` to `~/.zshrc`. `-S` writes none of it.
 
 ## The config
 
@@ -69,9 +74,14 @@ Hosts are named as `hostname -s` gives them, lower case, with anything a
 shell variable name cannot hold as `_` (`My-Laptop` -> `my_laptop`).
 
 Search order, first found wins: `$MY_SYNCTHING_CONFIG`, `--config <FILE>`,
-`/LINKS/default/my-syncthing.conf` (or `/LINKS/default/my-syncthing`),
+`<DIR>/my-syncthing.conf` (or `<DIR>/my-syncthing`),
 `~/.my-syncthing.conf`, `/etc/my-syncthing.conf`,
-`/usr/local/etc/my-syncthing.conf`.
+`/usr/local/etc/my-syncthing.conf` -- `<DIR>` is `CONFIG_SEARCH_DIR` in
+`/LINKS/default/site.conf`, an optional file a site may provide (without it,
+no `<DIR>` is searched). It is read, never run: plain `KEY="value"` lines, no
+`$` or backquote. With no config found, the error offers where to write
+one: `CONFIG_OFFER_DIR` first (with `CONFIG_OFFER_NOTE` beside it), then
+`/etc` and `~`.
 
 ## --install
 
@@ -166,12 +176,40 @@ folder name, both act on every folder of the host.
 ## status and check
 
 Per folder: state, completion per device, bytes needed, errors, conflict
-files. Per host: the hub connection (address, since), the Syncthing
-version, and the settings `--install` would change.
+files. Per host: the hub connection -- on the hub, every device's --
+(`connected via <address> since <time>`, or `NOT connected, last seen <time>`,
+`never seen` for a device Syncthing never met), the Syncthing version, and
+the settings `--install` would change. `diag devices` prints Syncthing's own
+record of when it last saw each device, as JSON: what a script asks to know
+whether a device connected since some moment, where `connected` only says
+how it is right now.
 
-Conditions (`CONDITIONS` picks): `not-running`, `hub-unreachable` (after
-`HUB_GRACE`), `folder-error`, `conflicts`, `out-of-sync` (after
-`SYNC_GRACE`), `drift` (a setting not as configured). `check` runs
+Conditions (`CONDITIONS` picks): `not-running` (Syncthing refused or missing:
+at once), `not-answering` (it runs but stays silent for 20s -- starved or busy
+with a scan, say: only when the next check finds it so too), `hub-unreachable` (after
+`HUB_GRACE`), `folder-error` (with Syncthing's own error text), `disk-low`,
+`conflicts`, `out-of-sync` (after `SYNC_GRACE`), `drift` (a setting not as
+configured).
+
+`hub-unreachable` is not told while this machine is offline: it has no route
+out, or it is a Mac in a dark wake (`pmset -g systemstate` lists no
+`Graphics`). A Mac asleep on battery still runs `check` in its dark wakes,
+with no network or with a route but no name lookup, and the hub's state is
+then unknown, not bad. The condition is forgotten without a `cleared`, so its
+`HUB_GRACE` starts afresh once the Mac is back; `status` adds `-- this Mac is
+offline [<why>]` to the hub line. A socket a sandbox or firewall refuses is
+no missing route: the hub is judged as usual.
+
+`disk-low` tells that a disk is filling up while Syncthing still syncs. Below
+a floor of free space Syncthing stops: every folder, when the volume of its
+database (its config directory) is below `minHomeDiskFree`; one folder, when
+that folder's volume is below its `minDiskFree`. The condition holds while
+free space is below `DISK_LOW_FACTOR` times that floor (2: a 2 % floor is
+told below 4 %), with the raw values: `the database (<path>): 2.40 % free
+[24.0 GB of 1.0 TB] -- near Syncthing's floor 2 %, ...`, `BELOW` once the
+floor is passed. A floor of 0 is no floor, and is not told.
+
+`check` runs
 `ALERT_NOW <subject> <body>` when a condition first holds, `ALERT_LATER`
 once if it still holds `ALERT_DELAY` later, and `ALERT_NOW` once more when
 it clears. `--test-mail` sends one test through `ALERT_LATER`.
@@ -195,6 +233,13 @@ The remedies, least invasive first:
 5. Last resort, on a host whose copy is NOT the only good one: remove the
    folder in the web UI; `--install` adds it again on the same path -- the
    data stays, the index is rebuilt.
+
+`rescan <PATH>` scans one absolute path -- a file or a directory -- in the
+deepest folder holding it (Syncthing's `POST /rest/db/scan?folder=<id>&sub=<path
+below its root>`); a path in no folder is an error. A writer whose change must
+reach the others now runs it after the write, so the change no longer waits
+for Syncthing's file watcher: on a Mac that is fseventsd, which, once behind,
+delivered a hub file's events up to 27 minutes late.
 
 ## The web UI's certificate
 
@@ -224,3 +269,43 @@ Syncthing REST API on loopback -- nothing real is touched. `<FILTER>` picks
 tests by title. Each test builds what it needs in a directory of its own, so
 the tests run in parallel blocks (one per core); the TAP lines keep each
 test's number from the list, and a block's detail prints in one piece.
+
+Where my-syncthing is developed, a commit runs the tests its change needs,
+chosen by the commit gate of my-rollout, a deployment tool not published
+here: it reads the run list from `--run-tests --list`, runs its choice
+by `--run-tests --titles <FILE>`, and on Python 3.12 or newer records the
+functions each selected test and its subprocesses ran. The gate also reads
+`my-syncthing.tests.links` for explicit links from definitions to tests.
+
+## Learned
+
+### 2026-12-08 19:20  #FROM:my-rollout's recorder, as its source says (not published)
+
+The gate's recorder puts a `python3` of its own first on the suite's PATH; a
+test is a call of the function `--run-tests --list` names. A child process
+counts toward the test running only when started as `python3 <script>` (its
+`#!` line or `sys.executable`; not `-c` or `-m`) with PATH and the
+`MY_ROLLOUT_REACH*` variables kept. Only the test harness (T.proc) does so.
+
+### 2026-11-30 02:05  #FROM:a hub's syncthing.log, config.xml and GET /rest/db/status (Syncthing v2.1.7)
+
+- With the database's volume below `options.minHomeDiskFree` (2 % there),
+  Syncthing puts EVERY folder in state `error`, and `/rest/db/status` carries
+  the reason in `error`: `insufficient space on disk for database
+  (<home>/index-v2): current 1.60 % < required 2 %`. The folders came back by
+  themselves once the space was there again.
+- A folder's own floor is its `minDiskFree`; both are `{value, unit}`, the
+  unit `%` or empty. The default for a new folder was 1 %.
+- Not read anywhere, my assumption: a unit `kB`, `MB`, `GB` or `TB` counts in
+  powers of 1000, and Syncthing's percentage is free over total bytes as
+  `statvfs` gives them to a non-root user -- what my-syncthing compares with.
+
+### 2026-11-29 23:05  #FROM:GET /rest/stats/device (Syncthing v2.1.7)
+
+- One entry per configured device, this host's own included, keyed by device
+  ID: `lastSeen` (RFC 3339, in the host's time zone) and
+  `lastConnectionDurationS`.
+- A device never seen has `lastSeen` `1970-01-01T01:00:00+01:00`, the epoch,
+  not an absent key (seen on this host's own entry).
+- A device connected right now showed a `lastSeen` of that very minute. A
+  guess from this one reading: it moves while connected.
