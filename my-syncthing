@@ -40,7 +40,6 @@ from typing import Final, NoReturn, cast
 NAME: Final = "my-syncthing"
 VERSION: Final = "1.4"
 SCRIPT_COMMIT = "76bf0d1"
-SCRIPT_RELEASE = ""
 CONFIG_ENV: Final = "MY_SYNCTHING_CONFIG"
 ON_MAC: Final = platform.system() == "Darwin"
 
@@ -1955,30 +1954,38 @@ def build_id() -> str:
 
 
 def version_string() -> str:
-    here = os.path.dirname(os.path.realpath(__file__))
-    desc = ""
+    """The number, whether these bytes ARE that release, and the build id.
+    In the tool's OWN repository (its top is this directory) git counts the
+    commits since the release commit -- the last one that changed the VERSION
+    line, which only `my-rollout release` sets; tags lag, as nothing tags a
+    release. Anywhere else -- a deployed copy, a repository of other projects,
+    whose commits are not this tool's -- the stamped commit answers."""
+    me = os.path.realpath(__file__)
+    here, rel = os.path.dirname(me), os.path.basename(me)
+
+    def git(*a: str) -> str:
+        p = subprocess.run(["git", "-C", here, *a], capture_output=True, text=True)
+        return p.stdout.strip() if p.returncode == 0 else ""
+
     if shutil.which("git"):
-        # git's tags are this tool's releases only in its OWN repository, whose
-        # top is this directory; a copy deployed into another repository would
-        # report that one's tags. There the stamp answers.
-        top = subprocess.run(["git", "-C", here, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-        if top.returncode == 0 and os.path.realpath(top.stdout.strip()) == here:
-            p = subprocess.run(["git", "-C", here, "describe", "--tags", "--long"], capture_output=True, text=True)
-            desc = p.stdout.strip() if p.returncode == 0 else ""
-    desc = desc or SCRIPT_RELEASE
-    m = re.fullmatch(r"(.+)-([0-9]+)-g([0-9a-f]+)", desc)
-    if m:
-        n = int(m.group(2))
-        what = f"the {m.group(1)} tag" if n == 0 else f"{n} commit(s) past {m.group(1)}, unreleased"
-        return f"{NAME} {VERSION}{'' if n == 0 else f'+{n}'} ({desc}: {what}, build {build_id()})"
+        top = git("rev-parse", "--show-toplevel")
+        base = git("log", "-n", "1", "--format=%h", "-G", "^VERSION: Final = ", "--", rel) \
+            if top and os.path.realpath(top) == here else ""
+        count = git("rev-list", "--count", f"{base}..HEAD") if base else ""
+        if count.isdigit():
+            n = int(count)
+            if n == 0:
+                return f"{NAME} {VERSION} ({base}: the {VERSION} release commit, build {build_id()})"
+            return (f"{NAME} {VERSION}+{n} ({base}..{git('rev-parse', '--short', 'HEAD')}: {n} commit(s) past "
+                    f"the {VERSION} release, unreleased, build {build_id()})")
     if SCRIPT_COMMIT:
         return f"{NAME} {VERSION} (commit {SCRIPT_COMMIT}, build {build_id()})"
     return f"{NAME} {VERSION} (build {build_id()}, unstamped)"
 
 
 def stamp_version() -> int:
-    """Record HEAD and git's describe string in this file, then AMEND the
-    commit that carries it. After committing, BEFORE pushing; tag afterwards.
+    """Record HEAD in this file, then AMEND the commit that carries it.
+    After committing, BEFORE pushing.
     The stamped sha lags HEAD by one: a commit cannot contain its own sha."""
     me = os.path.realpath(__file__)
     here, rel = os.path.dirname(me), os.path.basename(me)
@@ -1999,13 +2006,11 @@ def stamp_version() -> int:
     if git("diff", "--quiet", "--", rel).returncode != 0:
         err("00064", "--stamp-version: this file has uncommitted edits -- commit them first")
     sha = git("rev-parse", "--short", "HEAD").stdout.strip()
-    desc = git("describe", "--tags", "--long").stdout.strip()
     with open(me) as fh:
         src = fh.read()
-    new, n1 = re.subn(r'^SCRIPT_COMMIT = .*$', f'SCRIPT_COMMIT = "{sha}"', src, count=1, flags=re.M)
-    new, n2 = re.subn(r'^SCRIPT_RELEASE = .*$', f'SCRIPT_RELEASE = "{desc}"', new, count=1, flags=re.M)
-    if (n1, n2) != (1, 1):
-        err("00065", "--stamp-version: the stamp lines are not there")
+    new, n = re.subn(r'^SCRIPT_COMMIT = .*$', f'SCRIPT_COMMIT = "{sha}"', src, count=1, flags=re.M)
+    if n != 1:
+        err("00065", "--stamp-version: the SCRIPT_COMMIT line is not there")
     fd, tmp = tempfile.mkstemp(dir=here, prefix=f".{NAME}.stamp.")
     with os.fdopen(fd, "w") as fh:
         fh.write(new)
@@ -2013,8 +2018,7 @@ def stamp_version() -> int:
     os.replace(tmp, me)
     if git("add", "--", rel).returncode != 0 or git("commit", "--amend", "--no-edit").returncode != 0:
         err("00066", "--stamp-version: git add / commit --amend failed")
-    out(f"stamped SCRIPT_COMMIT={sha} SCRIPT_RELEASE={desc or '<no tag yet>'} -- "
-        f"HEAD is now {git('rev-parse', '--short', 'HEAD').stdout.strip()}")
+    out(f"stamped SCRIPT_COMMIT={sha} -- HEAD is now {git('rev-parse', '--short', 'HEAD').stdout.strip()}")
     return 0
 
 
@@ -3518,18 +3522,36 @@ def t_face(t: T) -> None:
 
 
 def t_version_owner(t: T) -> None:
+    """The real case (sh/my-appleRAID, 2026-12-09): one commit past an untagged
+    release, --version counted from the last tag and read '+27'."""
     repo = t.p("repo")
     os.makedirs(os.path.join(repo, "bin"))
-    git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"]
-    for a in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "x"], ["tag", "foreign-tag"]):
-        subprocess.run(["git", "-C", repo, *a] if a[0] == "init" else git + a, check=True, capture_output=True)
+    subprocess.run(["git", "init", "-q", repo], check=True, capture_output=True)
+
+    def git(*a: str) -> str:
+        return subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c",
+                               "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *a],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    git("commit", "-q", "--allow-empty", "-m", "before the release")
+    git("tag", "old-tag")
+    git("commit", "-q", "--allow-empty", "-m", "still before")
     for rel in ("bin", ""):
         shutil.copy(os.path.realpath(__file__), os.path.join(repo, rel, NAME))
+    git("add", "--", NAME, os.path.join("bin", NAME))
+    git("commit", "-q", "-m", "the release")
+    release = git("rev-parse", "--short", "HEAD")
+    t.has("in its own repository, at the release commit: that commit, no count", t.run(
+        "--version", script=os.path.join(repo, NAME))[1],
+        f"{NAME} {VERSION} ({release}: the {VERSION} release commit, build ")
+    git("commit", "-q", "--allow-empty", "-m", "one past")
+    o = t.run("--version", script=os.path.join(repo, NAME))[1]
+    t.has("ADVERSARIAL: one commit past an untagged release: +1 from the release commit, not +3 from the tag", o,
+          f"{NAME} {VERSION}+1 ({release}..{git('rev-parse', '--short', 'HEAD')}: 1 commit(s) past the "
+          f"{VERSION} release, unreleased, build ")
     o = t.run("--version", script=os.path.join(repo, "bin", NAME))[1]
-    t.is_("a copy deployed inside another repository: not that repository's tag",
-          ("foreign-tag" in o, f"(commit {SCRIPT_COMMIT}, build" in o), (False, True))
-    t.has("a copy at the top of its own repository: git's describe", t.run(
-        "--version", script=os.path.join(repo, NAME))[1], "(foreign-tag-0-g")
+    t.is_("a copy inside a repository of other projects: its stamp, no count of their commits",
+          ("old-tag" in o, "+" in o, f"{NAME} {VERSION} (commit {SCRIPT_COMMIT}, build" in o), (False, False, True))
 
 
 def t_suite_guard(t: T) -> None:
@@ -3623,7 +3645,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("rescan, restart", t_rescan_restart),
     ("--export-cert", t_export_cert),
     ("--help, a dashed verb, --version, SYNC_USER", t_face),
-    ("--version: git's tags only where the tool owns the repository", t_version_owner),
+    ("--version: counted from the release commit, only where the tool owns the repository", t_version_owner),
 )
 
 
