@@ -738,10 +738,11 @@ def keychain() -> str:
     return os.path.expanduser("~/Library/Keychains/login.keychain-db")
 
 
-def cert_work(home: str) -> CertWork | None:
+def cert_work(home: str, trust: bool) -> CertWork | None:
     """Why the web UI certificate makes the browser warn at https://127.0.0.1 (the address `web`
     opens): Syncthing's own is named for the host only, and self-signed. None when it would not,
-    or when there is no openssl to tell."""
+    or when there is no openssl to tell. TRUST: whether macOS's trust is judged too -- only
+    SYNC_USER's own run can: `security verify-cert` reads the trust of whoever runs it."""
     openssl = shutil.which("openssl")
     cert = os.path.join(home, "https-cert.pem")
     if not openssl:
@@ -755,7 +756,7 @@ def cert_work(home: str) -> CertWork | None:
     if run([openssl, "x509", "-in", cert, "-noout", "-checkend", str(CERT_RENEW)]).returncode != 0:
         end = run([openssl, "x509", "-in", cert, "-noout", "-enddate"]).stdout.strip().split("=", 1)[-1]
         return CertWork(True, f"web UI certificate: expires within 30 days [{end}]")
-    if ON_MAC and shutil.which("security") and run(
+    if trust and ON_MAC and shutil.which("security") and run(
             ["security", "verify-cert", "-c", cert, "-p", "ssl", "-n", "127.0.0.1", "-L", "-q"]).returncode != 0:
         return CertWork(False, "web UI certificate: not trusted on this Mac -- the browser warns")
     return None
@@ -830,7 +831,7 @@ def make_plan(cfg: Config, api: Api, host: str, my_id: str) -> Plan:
                            f"for this host -- left as it is")
     # folders this host is named in
     have_f = {jstr(o, "id"): o for o in (jobj(x, "folder") for x in jlist(api.get("/rest/config/folders")))}
-    home = os.path.expanduser("~")
+    home = sync_user_home(cfg)          # a folder's ~ is SYNC_USER's, whoever runs the tool
     for f in sorted(cfg.folders.values(), key=lambda x: x.id):
         if host not in f.hosts:
             continue
@@ -904,7 +905,11 @@ def make_plan(cfg: Config, api: Api, host: str, my_id: str) -> Plan:
             p.changes.append(Change("PATCH", "/rest/config/gui", {"useTLS": tls},
                                     f"web UI: useTLS {show(gui.get('useTLS'))} -> {show(tls)}"))
     if cfg.gui_tls == "yes" or (not cfg.gui_tls and api.obj("/rest/config/gui").get("useTLS") is True):
-        p.cert = cert_work(api.home)
+        own = not cfg.sync_user or cfg.sync_user == this_user()     # trust is per user on macOS
+        p.cert = cert_work(api.home, own)
+        if ON_MAC and not own:
+            p.notes.append(f"web UI certificate: whether it is trusted is {cfg.sync_user}'s keychain's -- "
+                           f"not judged as {this_user()}")
     return p
 
 
@@ -3174,6 +3179,33 @@ def t_sync_user_home(t: T) -> None:
           (rc, "SYNC_USER='no-such-user-x': no such user" in e), (2, True))
 
 
+def t_sync_user_plan(t: T) -> None:
+    # ada, 2026-12-09 02:41, `my-syncthing status` as root with SYNC_USER=me: '!!! drift: ... web UI
+    # certificate: not trusted on this Mac ...; folder sync: Syncthing has it at /Users/me/,sync, the
+    # config says /var/root/,sync' -- here the run's HOME (t.p("home")) stands for root's
+    import pwd
+    me = this_user()
+    folder = f"~/,sync hosts=hubx,{t.host}"
+    t.conf(FOLDER_data=folder, GUI_TLS="yes")
+    t.run("--install")                     # SYNC_USER's own run: the folder at HOME's ,sync, the cert trusted
+    t.hub_up()
+    t.stub.folder("data")["path"] = os.path.join(pwd.getpwnam(me).pw_dir, ",sync")
+    t.conf(FOLDER_data=folder, GUI_TLS="yes", SYNC_USER=me)
+    rc, o, e = t.run("status")
+    t.is_("a folder's ~/ is SYNC_USER's home, whoever runs status: no drift, nothing refused",
+          (rc, "drift" in e, "REFUSED" in o), (0, False, False))
+    if not ON_MAC:
+        return
+    t.stub.folder("data")["path"] = os.path.join(pwd.getpwnam("root").pw_dir, ",sync")
+    os.remove(t.p("trusted"))              # verify-cert now fails, as it does for root's own trust
+    t.conf(FOLDER_data=folder, GUI_TLS="yes", SYNC_USER="root")
+    rc, o, e = t.run("status")
+    t.is_("run by another than SYNC_USER: the certificate's trust is not judged by the runner's",
+          (rc, "not trusted on this Mac" in e + o), (0, False))
+    t.has("...and -V says so", t.run("status", "-V")[1],
+          f"web UI certificate: whether it is trusted is root's keychain's -- not judged as {me}")
+
+
 def t_firewall(t: T) -> None:
     t.conf(HUB_ADDRESSES="tcp://hub.example.org:22001 tcp://192.0.2.1:22000 quic://hub.example.org:22001")
     cfg = read_config(t.p("conf"))
@@ -3578,6 +3610,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("--install: a copied identity is refused", t_identity),
     ("--install: the service logs to Syncthing's own syncthing.log", t_service_log),
     ("SYNC_USER: whose Syncthing is read, whoever runs the tool", t_sync_user_home),
+    ("SYNC_USER: a folder's ~/ and the certificate's trust are judged as SYNC_USER's", t_sync_user_plan),
     ("--install as root: the Little Snitch rules, or one line why not", t_firewall),
     ("--install: GUI_TLS", t_gui_tls),
     ("--install: the web UI certificate -- for 127.0.0.1, trusted, renewed", t_gui_cert),

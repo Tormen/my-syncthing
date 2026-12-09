@@ -46,7 +46,9 @@ Exit: 0 healthy, 1 a condition holds (or `--install` needs the config
 changed), 2 an error.
 
 Whoever runs it -- root too -- reads the Syncthing of `SYNC_USER` (its home's
-`Library/Application Support/Syncthing`), never one of its own.
+`Library/Application Support/Syncthing`), never one of its own; a folder's
+`~/` is that home too. The web UI certificate's trust is judged and set only
+in `SYNC_USER`'s own run (macOS keeps trust per user); `-V` says so.
 
 Every run as a non-root user, a read-only verb's too, keeps the tool's zsh
 completion current: it writes `~/.zsh/completions/_my-syncthing` when that
