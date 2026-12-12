@@ -1945,7 +1945,7 @@ def cmd_uninstall(cfg: Config) -> int:
 
 
 # ---------------------------------------------------------------------------
-# --version, the stamp, the zsh completion
+# --version, the zsh completion
 
 def build_id() -> str:
     """A hash of the running file: two installs compare by their --version."""
@@ -1983,48 +1983,9 @@ def version_string() -> str:
     return f"{NAME} {VERSION} (build {build_id()}, unstamped)"
 
 
-def stamp_version() -> int:
-    """Record HEAD in this file, then AMEND the commit that carries it.
-    After committing, BEFORE pushing.
-    The stamped sha lags HEAD by one: a commit cannot contain its own sha."""
-    me = os.path.realpath(__file__)
-    here, rel = os.path.dirname(me), os.path.basename(me)
-
-    def git(*a: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["git", "-C", here, *a], capture_output=True, text=True)
-
-    if git("rev-parse", "--git-dir").returncode != 0:
-        err("00060", "--stamp-version: not a git checkout")
-    if git("rev-parse", "--abbrev-ref", "@{upstream}").returncode == 0 and \
-            git("merge-base", "--is-ancestor", "HEAD", "@{upstream}").returncode == 0:
-        err("00061", "--stamp-version: HEAD is already pushed -- amending would rewrite published history")
-    if not git("show", "--name-only", "--format=", "HEAD", "--", rel).stdout.strip():
-        err("00062", "--stamp-version: HEAD does not touch this file -- commit it first")
-    staged = git("diff", "--cached", "--name-only").stdout.split()
-    if staged:
-        err("00063", f"--stamp-version: something is staged, the amend would fold it in: {' '.join(staged)}")
-    if git("diff", "--quiet", "--", rel).returncode != 0:
-        err("00064", "--stamp-version: this file has uncommitted edits -- commit them first")
-    sha = git("rev-parse", "--short", "HEAD").stdout.strip()
-    with open(me) as fh:
-        src = fh.read()
-    new, n = re.subn(r'^SCRIPT_COMMIT = .*$', f'SCRIPT_COMMIT = "{sha}"', src, count=1, flags=re.M)
-    if n != 1:
-        err("00065", "--stamp-version: the SCRIPT_COMMIT line is not there")
-    fd, tmp = tempfile.mkstemp(dir=here, prefix=f".{NAME}.stamp.")
-    with os.fdopen(fd, "w") as fh:
-        fh.write(new)
-    shutil.copymode(me, tmp)
-    os.replace(tmp, me)
-    if git("add", "--", rel).returncode != 0 or git("commit", "--amend", "--no-edit").returncode != 0:
-        err("00066", "--stamp-version: git add / commit --amend failed")
-    out(f"stamped SCRIPT_COMMIT={sha} -- HEAD is now {git('rev-parse', '--short', 'HEAD').stdout.strip()}")
-    return 0
-
-
 VERBS: Final = ("status", "enable", "disable", "doctor", "rescan", "restart", "web", "check", "diag")
 FLAGS: Final = ("--install", "--uninstall", "--create-config", "--config", "--test-mail", "--export-cert", "--version",
-                "--run-tests", "--stamp-version", "--help")
+                "--run-tests", "--help")
 
 COMPLETION: Final = f"""#compdef {NAME}
 _{NAME.replace('-', '_')}() {{
@@ -2181,7 +2142,6 @@ ADMIN
   --run-tests --list   the run list, one <title> TAB <its function> per test
   --run-tests --titles <FILE>  exactly the tests whose titles FILE lists, one
                        per line -- what my-rollout's commit gate runs
-  --stamp-version      record the commit in this file (maintainer)
   -h, --help           this text
 
 REMEDIES for a folder out of sync, least invasive first (`doctor` says which)
@@ -2292,8 +2252,6 @@ def _main(args: list[str]) -> int:
         if not places:
             err("00073", f"--run-tests: no test title contains '{filt}'")
         return run_tests(places)
-    if verb == "--stamp-version":
-        return stamp_version()
     if verb == "--create-config" or verb.startswith("--create-config="):
         return create_config(verb.split("=", 1)[1] if "=" in verb else (vargs[0] if vargs else ""))
     if verb.startswith("--") and verb[2:] in VERBS:
@@ -3516,6 +3474,9 @@ def t_face(t: T) -> None:
     t.has("--status: answered, not 'unknown option'", t.run("--status")[2], f"you mean `{NAME} status`")
     t.has("an unknown verb: the verbs named", t.run("stats")[2], "status, enable, disable")
     t.has("--version: the build id", t.run("--version")[1], "build ")
+    rc, o, e = t.run("--stamp-version")
+    t.is_("--stamp-version: no such option -- my-rollout release alone writes SCRIPT_COMMIT, and --help names "
+          "it nowhere", (rc, "unknown option '--stamp-version'" in e, "stamp" in t.run("--help")[1]), (2, True, False))
     t.conf(SYNC_USER="somebody-else")
     rc, _, e = t.run("--install")
     t.is_("--install as another user than SYNC_USER: refused", (rc, "run --install as somebody-else" in e), (2, True))
