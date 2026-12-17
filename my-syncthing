@@ -1622,8 +1622,23 @@ def launchd_load(domain: str, label: str, path: str, changed: bool) -> None:
         err("00042", f"launchctl bootstrap {domain} {path} failed [rc {p.returncode}]: {p.stderr.strip()}")
 
 
+LOAD: Final = "my-load"       # whose CPU budget every launchd job starts in -- optional
+
+
+def budget_note() -> str:
+    """Said beside a launchd job --install writes: whether it starts in my-load's CPU budget."""
+    load = shutil.which(LOAD)
+    return f"in {LOAD}'s CPU budget [{load}]" if load else f"outside a CPU budget: no {LOAD} on PATH"
+
+
 def plist(label: str, argv: list[str], extra: JObj) -> bytes:
-    d: JObj = {"Label": label, "ProgramArguments": argv,
+    """A launchd job running ARGV. With my-load on PATH it runs `my-load run --cores 0 --priority 9
+    LABEL -- ARGV`, which becomes ARGV in the same pid: the job waits only while the budget is
+    overrun or a run of priority 9+ is ahead, and counts what it really uses."""
+    load = shutil.which(LOAD)
+    d: JObj = {"Label": label,
+               "ProgramArguments": [load, "run", "--cores", "0", "--priority", "9", label, "--", *argv] if load
+               else argv,
                "EnvironmentVariables": {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}}
     d.update(extra)
     return plistlib.dumps(d)
@@ -1703,7 +1718,7 @@ def install_root(cfg: Config) -> int:
         data = plist(LABEL, serve_args(cfg, binary), {
             "UserName": cfg.sync_user, "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
             "EnvironmentVariables": {"HOME": pw.pw_dir, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}})
-        changed = write_file(path, data, "the daemon, run as " + cfg.sync_user)
+        changed = write_file(path, data, f"the daemon, run as {cfg.sync_user}, {budget_note()}")
         if changed and not OUT.simulate:
             os.chown(path, 0, 0)
         launchd_load("system", LABEL, path, changed)
@@ -1760,7 +1775,7 @@ def ensure_service(cfg: Config, kind: str) -> bool:
         log = os.path.join(state_dir(cfg), "syncthing.log")
         changed = write_file(path, plist(LABEL, serve_args(cfg, binary), {
             "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
-            "StandardOutPath": log, "StandardErrorPath": log}), "Syncthing while you are logged in")
+            "StandardOutPath": log, "StandardErrorPath": log}), f"Syncthing while you are logged in, {budget_note()}")
         if not OUT.simulate:
             os.makedirs(state_dir(cfg), exist_ok=True)
         before = run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"]).returncode == 0
@@ -1782,7 +1797,7 @@ def ensure_check_agent(cfg: Config) -> None:
     if ON_MAC:
         path = os.path.expanduser(f"~/Library/LaunchAgents/{CHECK_LABEL}.plist")
         changed = write_file(path, plist(CHECK_LABEL, argv, {"StartInterval": cfg.check_interval, "RunAtLoad": True}),
-                             f"runs `check` every {cfg.check_interval}s")
+                             f"runs `check` every {cfg.check_interval}s, {budget_note()}")
         launchd_load(f"gui/{os.getuid()}", CHECK_LABEL, path, changed)
         return
     d = os.path.expanduser("~/.config/systemd/user")
@@ -2121,7 +2136,10 @@ MODIFIERS
 ADMIN
   --install            this host as the config says: Syncthing (Homebrew on
                        macOS), its identity, its service (SERVICE), settings,
-                       devices, folders, ignores, the check agent. A host the
+                       devices, folders, ignores, the check agent. On macOS
+                       each launchd job starts as `my-load run --cores 0
+                       --priority 9 <label> -- <command>` when my-load is
+                       on PATH. A host the
                        config does not know prints its DEVICE_ line and stops.
                        On a peer, a folder that already holds data starts
                        receive-only and becomes send-and-receive when nothing
@@ -3319,6 +3337,53 @@ def t_launchd_reload(t: T) -> None:
     t.is_("...and it is loaded", os.path.exists(t.p("loaded")), True)
 
 
+def t_cpu_budget(t: T) -> None:
+    """The real case: one Mac, 2026-12-14 18:39, load 47 on 18 cores, two test suites at once.
+    Every launchd job --install writes -- the service and the check agent -- starts as `my-load run
+    --cores 0 --priority 9 <its label> -- <its command>` when my-load is on PATH, so it waits only
+    while the budget is overrun or a priority-9+ run is ahead; without my-load, its command alone."""
+    if not ON_MAC:
+        t.ok("(macOS only: launchd)")
+        return
+    for name, body in (("launchctl", '[ "$1" != print ]'), ("pgrep", "exit 1"), ("syncthing", "exit 0"),
+                       (LOAD, "exit 0")):
+        with open(t.p("bin", name), "w") as fh:
+            fh.write(f"#!/bin/dash\n{body}\n")
+        os.chmod(t.p("bin", name), 0o755)
+    open(t.p("st", "cert.pem"), "w").close()
+    cfg = read_config(t.p("conf"))
+    agents = t.p("home", "Library", "LaunchAgents")
+    saved = {k: os.environ.get(k, "") for k in ("PATH", "HOME")}
+
+    def install() -> tuple[str, list[object], list[object]]:
+        got = io.StringIO()
+        os.environ["PATH"], os.environ["HOME"] = t.p("bin"), t.p("home")
+        try:
+            with contextlib.redirect_stdout(got):
+                ensure_service(cfg, "agent")
+                ensure_check_agent(cfg)
+        finally:
+            os.environ["PATH"], os.environ["HOME"] = saved["PATH"], saved["HOME"]
+        jobs: list[list[object]] = []
+        for label in (LABEL, CHECK_LABEL):
+            with open(os.path.join(agents, f"{label}.plist"), "rb") as fh:
+                jobs.append(cast(list[object], cast(JObj, plistlib.load(fh))["ProgramArguments"]))
+        return got.getvalue(), jobs[0], jobs[1]
+
+    me = [os.path.abspath(sys.argv[0]), "check", "-Q"] + (["--config", cfg.path] if cfg.path else [])
+    o, serve, check = install()
+    head = [t.p("bin", LOAD), "run", "--cores", "0", "--priority", "9"]
+    t.is_("the service: my-load run, its label as the WHAT, then Syncthing itself",
+          serve, [*head, LABEL, "--", *serve_args(cfg, t.p("bin", "syncthing"))])
+    t.is_("the check agent: the same, then `check`", check, [*head, CHECK_LABEL, "--", *me])
+    t.is_("...each said, with the my-load it runs", o.count(f"in {LOAD}'s CPU budget [{t.p('bin', LOAD)}]"), 2)
+    os.remove(t.p("bin", LOAD))
+    o, serve, check = install()
+    t.is_("no my-load on PATH: each its command alone",
+          (serve, check), (serve_args(cfg, t.p("bin", "syncthing")), me))
+    t.is_("...said beside each", o.count(f"outside a CPU budget: no {LOAD} on PATH"), 2)
+
+
 def t_api_pinned(t: T) -> None:
     # the web UI's certificate is trusted by being EXACTLY the one in https-cert.pem -- never
     # as a trust anchor: Apple's python (LibreSSL 2.8.3) refuses Syncthing's own certificate
@@ -3601,6 +3666,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("the API over https: trusted by being the exact certificate of https-cert.pem", t_api_pinned),
     ("--install: the web UI certificate -- a refused trust is not counted as made", t_cert_denied),
     ("--install: a changed service is reloaded once launchd has let go of the old one", t_launchd_reload),
+    ("--install: every launchd job starts in my-load's CPU budget", t_cpu_budget),
     ("--install: waits for the hub, or warns", t_wait_hub),
     ("doctor: every section, read-only", t_doctor),
     ("rescan, restart", t_rescan_restart),

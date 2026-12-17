@@ -137,6 +137,14 @@ a second run prints nothing to change.
    already has at ANOTHER path is refused, both paths named: moving a
    synced folder is a decision for a person.
 7. **The check agent**, every `CHECK_INTERVAL`.
+
+   On macOS every launchd job of steps 3 and 7 starts in
+   [my-load](https://github.com/Tormen/my-load)'s CPU budget when `my-load`
+   is on the PATH `--install` runs with: `my-load run --cores 0 --priority 9
+   <label> -- <command>`, which becomes the command in the same pid. It
+   waits only while the budget is overrun or a run of priority 9+ is ahead,
+   and counts what it really uses. Without my-load: the command alone. Each
+   written job says which.
 8. On a peer: the first connection to the hub, waited for up to
    `CONNECT_WAIT`; if none comes, a warning names the addresses dialled and
    the hub's listen ports to check in its firewall.
