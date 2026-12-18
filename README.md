@@ -229,7 +229,9 @@ it clears. `--test-mail` sends one test through `ALERT_LATER`.
 `doctor [<FOLDER>]` explains, read-only, why a folder is out of sync here:
 1 the connection to each of its devices, 2 the state, 3 the files still
 needed here (what "out of sync" refers to) and 3b what the others still
-need from here, 4 the per-file errors -- usually THE reason --, 5 conflict
+need from here -- how many, how much, the oldest change; a device that is
+connected, while this host has it all, yet lacks a change 10 minutes old
+is said to be not taking them: look on that device --, 4 the per-file errors -- usually THE reason --, 5 conflict
 files, 6 the ignores (a file ignored here never arrives, by design), 7 disk
 space and Syncthing's reserve, 8 the clock.
 
