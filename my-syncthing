@@ -164,6 +164,8 @@ DISK_LOW_FACTOR=2         # disk-low counts while a volume's free space is below
 ALERT_NOW=""              # run at once with <subject> <body>, e.g. a desktop notification
 ALERT_LATER=""            # run once if it still holds ALERT_DELAY later, e.g. a mail
 ALERT_DELAY=30m
+ALERT_REPEAT="disk-low 6h"   # <condition>... <interval>: ALERT_LATER again each interval
+                          # while one of these holds; empty: every condition once
 
 ## the devices, one line each, named by host (`--install` on a new host
 ## prints its line):
@@ -176,7 +178,8 @@ ALERT_DELAY=30m
 
 KEYS: Final = ("HUB", "HUB_ADDRESSES", "HUB_LISTEN", "PEER_LISTEN", "PHONE_HOME", "SYNC_USER",
                "SERVICE", "SYNCTHING_HOME", "CHECK_AGENT", "CHECK_INTERVAL", "CONNECT_WAIT", "GUI_TLS", "STATE_DIR",
-               "CONDITIONS", "HUB_GRACE", "SYNC_GRACE", "DISK_LOW_FACTOR", "ALERT_NOW", "ALERT_LATER", "ALERT_DELAY")
+               "CONDITIONS", "HUB_GRACE", "SYNC_GRACE", "DISK_LOW_FACTOR", "ALERT_NOW", "ALERT_LATER", "ALERT_DELAY",
+               "ALERT_REPEAT")
 CONDITION_NAMES: Final = ("not-running", "not-answering", "hub-unreachable", "folder-error", "disk-low",
                           "conflicts", "out-of-sync", "stall", "drift")
 DEVICE_ID: Final = re.compile(r"[A-Z2-7]{7}(-[A-Z2-7]{7}){7}")
@@ -219,6 +222,8 @@ class Config:
     alert_now: str
     alert_later: str
     alert_delay: int
+    alert_repeat: tuple[str, ...]     # the conditions whose ALERT_LATER repeats
+    alert_repeat_every: int           # > 0 when alert_repeat names any
     connect_wait: int
     gui_tls: str                      # "", yes, no
     devices: dict[str, str]           # host -> device ID
@@ -358,6 +363,19 @@ def config_offer(site: Site, search: list[str]) -> str:
     return "\n".join(f"        > {NAME} --create-config > {p}" + (f"   ({note})" if note else "") for p, note in offer)
 
 
+def parse_alert_repeat(text: str) -> tuple[tuple[str, ...], int]:
+    """ALERT_REPEAT: '<condition>... <interval>' -> (the conditions, the interval in seconds); empty: none."""
+    words = text.split()
+    if not words:
+        return (), 0
+    conds, last = tuple(words[:-1]), words[-1]
+    bad = [c for c in conds if c not in CONDITION_NAMES]
+    if not conds or bad or not re.fullmatch(r"[1-9][0-9]*[smhd]", last):
+        err("00083", f"ALERT_REPEAT='{text}': the conditions, then one interval above 0 ('disk-low 6h') -- "
+            f"the conditions are {', '.join(CONDITION_NAMES)}")
+    return conds, duration(last, "ALERT_REPEAT")
+
+
 def read_config(path: str) -> Config:
     """Source the defaults, then the file, in /bin/sh; read the variables back."""
     script = ('set -a; eval "$MY_SYNCTHING_DEFAULTS" || exit 3; [ -z "$1" ] || . "$1" || exit 4; '
@@ -401,6 +419,7 @@ def read_config(path: str) -> Config:
     if not 1 <= factor < float("inf"):
         err("00077", f"DISK_LOW_FACTOR='{v('DISK_LOW_FACTOR')}': a number, 1 or more -- 1 tells only once "
             f"Syncthing's own floor is passed")
+    repeat, every = parse_alert_repeat(v("ALERT_REPEAT"))
     hub = v("HUB").lower()       # host names compare as this_host() gives them
     for f in folders.values():
         if hub and hub not in f.hosts:
@@ -415,6 +434,7 @@ def read_config(path: str) -> Config:
         conditions=conds, hub_grace=duration(v("HUB_GRACE"), "HUB_GRACE"),
         sync_grace=duration(v("SYNC_GRACE"), "SYNC_GRACE"), disk_low_factor=factor, alert_now=v("ALERT_NOW"),
         alert_later=v("ALERT_LATER"), alert_delay=duration(v("ALERT_DELAY"), "ALERT_DELAY"),
+        alert_repeat=repeat, alert_repeat_every=every,
         connect_wait=duration(v("CONNECT_WAIT"), "CONNECT_WAIT"), gui_tls=v("GUI_TLS"),
         devices=devices, folders=folders)
 
@@ -1328,9 +1348,14 @@ def cmd_check(cfg: Config) -> int:
         if not rec.get("now"):
             alert(cfg.alert_now, subject, c.detail)
             rec["now"] = now
-        if not rec.get("later") and now - rec["first"] - c.grace >= cfg.alert_delay:
+        repeats = c.name in cfg.alert_repeat
+        last = rec.get("later")
+        if (now - rec["first"] - c.grace >= cfg.alert_delay if not last
+                else repeats and now - last >= cfg.alert_repeat_every):
+            every = (f"; told again every {ago(cfg.alert_repeat_every)} while it holds (ALERT_REPEAT)"
+                     if repeats else "")
             alert(cfg.alert_later, subject, f"{c.detail}\n\nsince "
-                  + time.strftime("%Y-%m-%d %H:%M", time.localtime(rec["first"] + c.grace)))
+                  + time.strftime("%Y-%m-%d %H:%M", time.localtime(rec["first"] + c.grace)) + every)
             rec["later"] = now
     for name in [n for n in seen if n not in {c.name for c in conds}]:
         # Offline, the hub's state is unknown, not cleared: forget it, so its clock starts afresh.
@@ -2192,7 +2217,8 @@ VERBS
   web                  open this host's Syncthing web UI in the default browser
   check                the conditions; each is run through ALERT_NOW at once
                        and, still there ALERT_DELAY later, through ALERT_LATER
-                       once -- what the check agent runs
+                       once (ALERT_REPEAT's: each interval while they hold)
+                       -- what the check agent runs
   diag [<BLOCK>]       a building block: {', '.join(DIAG)}
 
 MODIFIERS
@@ -3066,6 +3092,44 @@ def t_disk_low(t: T) -> None:
     t.is_("DISK_LOW_FACTOR below 1: refused", (rc, e.startswith("ERROR 00077")), (2, True))
 
 
+def t_alert_repeat(t: T) -> None:
+    """The real case: horse 2026-12-19, its disk 1.61 % free (below Syncthing's 2 % floor) from 23:24
+    until the user freed it at 15:49 -- one mail at 23:54, then nothing for 16 hours. ALERT_REPEAT's
+    default mails disk-low again every 6 h while it holds; a stall held as long still mails once."""
+    t.run("--install")
+    t.hub_up()
+    t.stub.options["minHomeDiskFree"] = {"value": 2, "unit": "%"}
+    t.stub.remote_needed = [("a.tsv", "2026-12-18T23:20:00+01:00")]
+    t.conf(ALERT_DELAY="0s")
+    tb = 1000 ** 4
+    path = t.p("state", "state.json")
+    mails: list[str] = []                       # '<hour> <condition>' per ALERT_LATER
+    for hour in range(14):                      # 13 h of checks, the clock moved an hour between them
+        if hour:
+            with open(path) as fh:
+                st = cast(dict[str, dict[str, dict[str, float]]], json.load(fh))
+            for rec in st["conditions"].values():
+                for k in rec:
+                    rec[k] -= 3600
+            with open(path, "w") as fh:
+                json.dump(st, fh)
+        n = len(t.alerts())
+        t.run("check", plant=f"disk={tb * 161 // 10000}:{tb}")
+        mails += [f"{hour} {a.split('|')[1].split(': ')[-1]}" for a in t.alerts()[n:] if a.startswith("later|")]
+    t.is_("13 h of disk-low: ALERT_LATER at 0, 6 and 12 h", [m for m in mails if m.endswith(" disk-low")],
+          ["0 disk-low", "6 disk-low", "12 disk-low"])
+    t.is_("...a stall held as long: once", [m for m in mails if m.endswith(" stall")], ["0 stall"])
+    later = [a for a in t.alerts() if a.startswith(f"later|{NAME} {t.host}: disk-low|")]
+    t.has("...each mail says it repeats", later[-1], "; told again every 6h 0m while it holds (ALERT_REPEAT)")
+    t.is_("...the stall's does not", any("ALERT_REPEAT" in a for a in t.alerts() if "stall|" in a), False)
+    t.conf(ALERT_REPEAT="")
+    t.is_("ALERT_REPEAT empty: valid, nothing repeats", t.run("check", plant=f"disk={tb * 161 // 10000}:{tb}")[0], 1)
+    for bad in ("disk-low", "6h", "disk-lo 6h", "disk-low 0h"):
+        t.conf(ALERT_REPEAT=bad)
+        rc, _, e = t.run("status")
+        t.is_(f"ALERT_REPEAT='{bad}': refused, rc 2", (rc, e.startswith("ERROR 00083")), (2, True))
+
+
 def t_state_mode(t: T) -> None:
     t.run("--install")
     t.run("check")
@@ -3774,6 +3838,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("check: offline only on no route, not on a refused socket", t_no_route),
     ("check: a dark wake is offline, even with a route", t_dark_wake),
     ("check: disk-low before Syncthing's floor, the folder's error text", t_disk_low),
+    ("check: ALERT_REPEAT mails disk-low again every 6 h while it holds, a stall once", t_alert_repeat),
     ("state.json: a new one takes the umask, a rewrite keeps its mode", t_state_mode),
     ("--test-mail", t_test_mail),
     ("-S changes nothing", t_simulate),

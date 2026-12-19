@@ -227,7 +227,11 @@ floor is passed. A floor of 0 is no floor, and is not told.
 `check` runs
 `ALERT_NOW <subject> <body>` when a condition first holds, `ALERT_LATER`
 once if it still holds `ALERT_DELAY` later, and `ALERT_NOW` once more when
-it clears. `--test-mail` sends one test through `ALERT_LATER`.
+it clears. A condition `ALERT_REPEAT` names (`<condition>... <interval>`,
+default `disk-low 6h`; empty: none) gets `ALERT_LATER` again each interval
+after the last one while it holds, its body saying so -- a full disk mails
+four times a day until it is freed. `--test-mail` sends one test through
+`ALERT_LATER`.
 
 ## doctor, rescan, restart
 
