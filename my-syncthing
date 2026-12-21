@@ -645,7 +645,8 @@ class Api:
     home: str
     pin: bytes
 
-    def call(self, method: str, path: str, body: object = None) -> object:
+    def call(self, method: str, path: str, body: object = None, timeout: float | None = None) -> object:
+        t = API_TIMEOUT if timeout is None else timeout
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.base + path, data=data, method=method,
                                      headers={"X-API-Key": self.key, "Content-Type": "application/json"})
@@ -653,7 +654,7 @@ class Api:
         try:
             opener = urllib.request.build_opener(_PinnedHandler(self.ctx, self.pin)) if self.ctx \
                 else urllib.request.build_opener()
-            with opener.open(req, timeout=API_TIMEOUT) as r:
+            with opener.open(req, timeout=t) as r:
                 raw = r.read()
         except urllib.error.HTTPError as e:
             err("00025", f"Syncthing refused {method} {path} [HTTP {e.code}]: "
@@ -661,7 +662,7 @@ class Api:
         except (urllib.error.URLError, OSError) as e:
             reason = getattr(e, "reason", e)
             if isinstance(reason, socket.timeout):       # TimeoutError from 3.10 on; 3.9's own class
-                raise Down("00076", f"Syncthing does not answer within {API_TIMEOUT:g}s at {self.base} "
+                raise Down("00076", f"Syncthing does not answer within {t:g}s at {self.base} "
                            f"[{reason}]", slow=True) from e
             raise Down("00026", f"Syncthing does not answer at {self.base} [{reason}]") from e
         if not raw.strip():
@@ -671,11 +672,11 @@ class Api:
         except ValueError:
             err("00027", f"Syncthing's answer to {method} {path} is not JSON")
 
-    def get(self, path: str) -> object:
-        return self.call("GET", path)
+    def get(self, path: str, timeout: float | None = None) -> object:
+        return self.call("GET", path, timeout=timeout)
 
-    def obj(self, path: str) -> JObj:
-        return jobj(self.get(path), path)
+    def obj(self, path: str, timeout: float | None = None) -> JObj:
+        return jobj(self.get(path, timeout=timeout), path)
 
     def write(self, change: Change) -> None:
         if OUT.simulate:
@@ -1552,12 +1553,32 @@ def scan_targets(api: Api, args: list[str]) -> list[tuple[str, str]]:
     return found
 
 
+SCAN_BUSY: Final = ("scanning", "scan-waiting", "syncing", "sync-waiting", "sync-preparing", "cleaning", "clean-waiting")
+
+
 def cmd_rescan(cfg: Config, args: list[str]) -> int:
     api = connect(cfg)
     for fid, sub in scan_targets(api, args):
         q = urllib.parse.urlencode({"folder": fid, **({"sub": sub} if sub else {})})
-        api.write(Change("POST", f"/rest/db/scan?{q}", None, ""))
-        out(f" >>> folder {fid}{f': {sub}' if sub else ''}: rescan requested")
+        label = f"folder {fid}{f': {sub}' if sub else ''}"
+        try:
+            api.write(Change("POST", f"/rest/db/scan?{q}", None, ""))
+        except Down as e:
+            if not e.slow:
+                raise
+            # POST /rest/db/scan blocks until the folder finishes its active work and the
+            # requested scan; Syncthing still runs the queued scan after the client stops
+            # waiting, while GET /rest/db/status answers at once when Syncthing is alive.
+            try:
+                st = jstr(api.obj(f"/rest/db/status?{urllib.parse.urlencode({'folder': fid})}",
+                                  timeout=min(API_TIMEOUT, 5.0)), "state")
+            except Down:
+                raise e from None
+            if st not in SCAN_BUSY:
+                raise
+            out(f" >>> {label}: rescan requested [state={st}, still busy after {API_TIMEOUT:g}s]")
+            continue
+        out(f" >>> {label}: rescan requested")
     return 0
 
 
@@ -2436,6 +2457,7 @@ class Stub:
         self.file_errors: dict[str, list[object]] = {}
         self.writes: list[tuple[str, str, object]] = []
         self.hang = 0.0                   # >0: each request is held this long, then dropped unanswered
+        self.hang_paths: set[str] = set() # non-empty: only these paths hang (after handle() records writes)
         self.port = 0
         self.stop: Callable[[], None] = lambda: None
 
@@ -2449,7 +2471,7 @@ class Stub:
                 pass
 
             def answer(self) -> None:
-                if stub.hang:
+                if stub.hang and not stub.hang_paths:
                     time.sleep(stub.hang)
                     return
                 if self.headers.get("X-API-Key") != stub.key:
@@ -2459,6 +2481,9 @@ class Stub:
                 n = int(self.headers.get("Content-Length") or 0)
                 body: object = json.loads(self.rfile.read(n)) if n else None
                 code, obj = stub.handle(self.command, self.path, body)
+                if stub.hang and urllib.parse.urlsplit(self.path).path in stub.hang_paths:
+                    time.sleep(stub.hang)
+                    return
                 data = json.dumps(obj).encode()
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
@@ -3711,6 +3736,45 @@ def t_rescan_restart(t: T) -> None:
           (0, [("POST", "/rest/system/restart")], True))
 
 
+def t_rescan_busy(t: T) -> None:
+    t.run("--install")
+    os.makedirs(t.p("data", ",state", "writer"))
+    tick = t.p("data", ",state", "writer", "last.txt")
+    with open(tick, "w") as fh:
+        fh.write("2026-12-21_2006.37\n")
+    # POST /rest/db/scan blocks while the folder is running a ~31s periodic scan; GET /rest/db/status answers at once
+    t.stub.hang = 0.8
+    t.stub.hang_paths = {"/rest/db/scan"}
+    t.stub.state["data"] = "scanning"
+    n = len(t.stub.writes)
+    rc, o, e = t.run("-Q", "rescan", tick, plant="timeout=0.3")
+    t.is_("-Q rescan <PATH> during an active scan: rc 0, quiet, POST delivered",
+          (rc, o, e, [w[:2] for w in t.stub.writes[n:]]),
+          (0, "", "", [("POST", "/rest/db/scan?folder=data&sub=%2Cstate%2Fwriter%2Flast.txt")]))
+    rc, o, e = t.run("rescan", "data", plant="timeout=0.3")
+    t.is_("rescan <FOLDER> while scanning: rc 0, reports state and wait",
+          (rc, o, e), (0, " >>> folder data: rescan requested [state=scanning, still busy after 0.3s]\n", ""))
+    t.stub.state["data"] = "syncing"
+    rc, o, e = t.run("rescan", tick, plant="timeout=0.3")
+    t.is_("...while syncing too: rc 0, names state=syncing",
+          (rc, "[state=syncing, still busy after 0.3s]" in o, e), (0, True, ""))
+    t.stub.state["data"] = "idle"
+    rc, _, e = t.run("rescan", tick, plant="timeout=0.3")
+    t.is_("...folder idle yet POST timed out: rc 2, ERROR 00076", (rc, "ERROR 00076" in e), (2, True))
+    t.stub.state["data"] = "error"
+    rc, _, e = t.run("rescan", tick, plant="timeout=0.3")
+    t.is_("...folder in error and POST timed out: rc 2, ERROR 00076", (rc, "ERROR 00076" in e), (2, True))
+    t.stub.state["data"] = "scanning"
+    t.stub.hang_paths = {"/rest/db/scan", "/rest/db/status"}
+    rc, _, e = t.run("rescan", tick, plant="timeout=0.3")
+    t.is_("...Syncthing hung on status check too: rc 2, ERROR 00076", (rc, "ERROR 00076" in e), (2, True))
+    t.stub.hang = 0.0
+    t.stub.hang_paths.clear()
+    t.stub.stop()
+    rc, _, e = t.run("rescan", "data")
+    t.is_("...Syncthing not running: rc 2, ERROR 00026", (rc, "ERROR 00026" in e), (2, True))
+
+
 def t_export_cert(t: T) -> None:
     rc, _, e = t.run("--export-cert")
     t.is_("no certificate yet: rc 2, saying where it looked", (rc, f"{t.p('st')}/https-cert.pem" in e), (2, True))
@@ -3864,6 +3928,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("doctor: a connected device that takes nothing is named a stall, with its time", t_doctor_stall),
     ("status and check: a stalled peer is a condition, its need beside its percentage", t_status_stall),
     ("rescan, restart", t_rescan_restart),
+    ("rescan: a slow POST /rest/db/scan succeeds while the folder is busy, fails when idle or hung", t_rescan_busy),
     ("--export-cert", t_export_cert),
     ("--help, a dashed verb, --version, SYNC_USER", t_face),
     ("--version: counted from the release commit, only where the tool owns the repository", t_version_owner),

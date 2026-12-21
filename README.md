@@ -260,7 +260,12 @@ deepest folder holding it (Syncthing's `POST /rest/db/scan?folder=<id>&sub=<path
 below its root>`); a path in no folder is an error. A writer whose change must
 reach the others now runs it after the write, so the change no longer waits
 for Syncthing's file watcher: on a Mac that is fseventsd, which, once behind,
-delivered a hub file's events up to 27 minutes late.
+delivered a hub file's events up to 27 minutes late. Because `POST /rest/db/scan`
+blocks in Syncthing until the folder finishes its active work and the requested
+scan, a call that has not returned within 20s checks `GET /rest/db/status`: if
+the folder is actively busy (`scanning`, `syncing`, ...), `rescan` succeeds and
+reports its state (Syncthing runs the queued scan once the current one finishes);
+if Syncthing does not answer or the folder is idle/error, it fails as usual.
 
 ## The web UI's certificate
 
@@ -299,6 +304,21 @@ functions each selected test and its subprocesses ran. The gate also reads
 `my-syncthing.tests.links` for explicit links from definitions to tests.
 
 ## Learned
+
+### 2026-12-21 20:22  #FROM:POST /rest/db/scan, GET /rest/db/status and GET /rest/events (Syncthing v2.2.0)
+
+- `POST /rest/db/scan` is synchronous on the folder loop: it blocks until the
+  folder finishes any active scan or sync and then finishes the requested scan
+  (measured 30.95s / 34.71s on a 40.6 GB, 107k-file folder; a concurrent
+  single-file `sub=` scan sent 2s in blocked 28.90s).
+- During the scan, `GET /rest/db/status?folder=<id>`, `GET /rest/config/folders`
+  and `GET /rest/system/status` still answer immediately (`0.00s`), with `state`
+  `scanning` (the other active folder states: `scan-waiting`, `syncing`,
+  `sync-waiting`, `sync-preparing`, `cleaning`, `clean-waiting`).
+- When the HTTP client times out and closes its connection before the active
+  scan finishes (tested at 2s on an untouched file), Syncthing still runs the
+  queued `sub=` scan immediately once the active scan returns to `idle` (0.8 ms
+  later in `/rest/events`).
 
 ### 2026-12-08 19:20  #FROM:my-rollout's recorder, as its source says (not published)
 
