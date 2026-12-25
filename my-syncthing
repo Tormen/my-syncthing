@@ -40,8 +40,8 @@ from collections.abc import Callable, Sequence
 from typing import Final, NoReturn, cast
 
 NAME: Final = "my-syncthing"
-VERSION: Final = "1.9"
-SCRIPT_COMMIT = "1073a7f"
+VERSION: Final = "1.10"
+SCRIPT_COMMIT = "a594985"
 CONFIG_ENV: Final = "MY_SYNCTHING_CONFIG"
 ON_MAC: Final = platform.system() == "Darwin"
 
