@@ -518,7 +518,7 @@ def load_state(cfg: Config) -> dict[str, dict[str, dict[str, float]]]:
         with open(path) as fh:
             data = json.load(fh)
     except FileNotFoundError:
-        return {"conditions": {}, "disabled": {}}
+        return {"conditions": {}, "disabled": {}, "remotes": {}}
     except (OSError, ValueError) as e:
         err("00021", f"cannot read my state '{path}': {e}")
     if not isinstance(data, dict):
@@ -526,6 +526,7 @@ def load_state(cfg: Config) -> dict[str, dict[str, dict[str, float]]]:
     st = cast(dict[str, dict[str, dict[str, float]]], data)
     st.setdefault("conditions", {})
     st.setdefault("disabled", {})
+    st.setdefault("remotes", {})
     return st
 
 
@@ -938,8 +939,11 @@ def make_plan(cfg: Config, api: Api, host: str, my_id: str) -> Plan:
 # ---------------------------------------------------------------------------
 # facts and conditions -- what status and check report
 
-STALL_S: Final = 600    # a connected device takes a change within seconds: ten minutes without is a stall
-NEED_SCAN: Final = 1000  # the needed files read to find the oldest; past it, the oldest of those
+STALL_S: Final = 600    # a connected device takes a change within seconds: ten minutes without progress is a stall
+
+
+def fmt_ts(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
 @dataclass(frozen=True)
@@ -948,33 +952,80 @@ class Remote:
     name: str
     completion: float                       # Syncthing's %, of bytes: 6.4 MB of 40.6 GB rounds to 100
     state: str                              # its remoteState
+    connected: bool
     items: int
     size: int                               # bytes
-    oldest: str                             # when the oldest change it needs was modified; '' for none
+    seq: int                                # its remote index sequence: moves forward whenever it takes an item
     names: tuple[str, ...]                  # the first needed, at most five
-    stalled: bool                           # connected, this host needs nothing, the oldest 10+ minutes old
+    since: float                            # epoch when this need was first seen unchanged; 0 when fresh/progressed
+    stalled: bool                           # connected, this host needs nothing, no progress for STALL_S
 
     def percent(self) -> str:
         """Never 100% while it still needs an item: the percentage is floored, at most 99 then."""
         return f"{min(math.floor(self.completion), 99 if self.items else 100)}%"
 
     def need(self) -> str:
-        return f"{self.items} item(s), {human(self.size)}" + (f" since {when(self.oldest)}" if self.oldest else "")
+        base = f"{self.items} item(s), {human(self.size)}"
+        if self.stalled and self.since:
+            return f"{base}, unchanged since {fmt_ts(self.since)}"
+        return base
 
 
-def remote(api: Api, name: str, fid: str, dev: str, connected: bool, have_all: bool) -> Remote:
+def remote_progressed(rec: dict[str, float], items: int, size: int, seq: int, conn_since: float) -> bool:
+    """True when the peer made progress since REC (its index sequence moved forward, or what it
+    needs shrank), or reconnected since REC was recorded."""
+    if conn_since > rec.get("since", 0.0):
+        return True
+    return (seq > int(rec.get("seq", 0))
+            or items < int(rec.get("items", 0))
+            or size < int(rec.get("size", 0)))
+
+
+def remote(api: Api, name: str, fid: str, dev: str, conn: JObj, have_all: bool,
+           rec: dict[str, float] | None, now: float) -> Remote:
     """What device DEV still needs of folder FID. Connected, while this host has everything, yet
-    the oldest change 10+ minutes old: a stall -- the device takes nothing, and its own Syncthing
-    is where to look (a peer, 2026-12-19: connected, it took nothing after 10:12 for 3.5 h, while
-    status said '100%' and 'in sync')."""
+    no progress (its sequence did not move and its need did not shrink) for STALL_S: a stall --
+    the device takes nothing, and its own Syncthing is where to look (a peer, 2026-12-19:
+    connected, it took nothing after 10:12 for 3.5 h, while status said '100%' and 'in sync').
+    Judged by progress against REC (state.json), never by the files' own mtime: freshly copied
+    files that kept old dates are a running transfer, not a stall (2026-12-25)."""
+    connected = conn.get("connected") is True
+    conn_since = epoch(jstr(conn, "startedAt")) if connected else 0.0
     c = api.obj(f"/rest/db/completion?folder={fid}&device={dev}")
-    files = file_objs(api.get(f"/rest/db/remoteneed?folder={fid}&device={dev}&page=1"
-                              f"&perpage={max(5, min(jint(c, 'needItems'), NEED_SCAN))}"))
-    oldest = min((jstr(x, "modified") for x in files), key=epoch) if files else ""
+    need_items = jint(c, "needItems")
+    size = jint(c, "needBytes")
+    files = file_objs(api.get(f"/rest/db/remoteneed?folder={fid}&device={dev}&page=1&perpage=5")) \
+        if need_items or size else []
+    items = max(need_items, len(files))
+    seq = jint(c, "sequence")
+    since = 0.0
+    if items and connected and have_all and rec is not None \
+            and not remote_progressed(rec, items, size, seq, conn_since):
+        since = rec.get("since", 0.0)
+    stalled = bool(since) and now - since >= STALL_S
     return Remote(name=name, completion=jnum(c, "completion"), state=jstr(c, "remoteState"),
-                  items=max(jint(c, "needItems"), len(files)), size=jint(c, "needBytes"), oldest=oldest,
-                  names=tuple(jstr(x, "name") for x in files[:5]),
-                  stalled=bool(files) and connected and have_all and time.time() - epoch(oldest) >= STALL_S)
+                  connected=connected, items=items, size=size, seq=seq,
+                  names=tuple(jstr(x, "name") for x in files[:5]), since=since, stalled=stalled)
+
+
+def track_remotes(st: dict[str, dict[str, dict[str, float]]], f: Facts, now: float) -> None:
+    """Persist each connected peer's progress baseline in state.json: keep the baseline while no
+    progress happened, reset it on progress or first sight, drop entries once caught up or away."""
+    remotes = st["remotes"]
+    active: set[str] = set()
+    for fo in f.folders:
+        if fo.paused or not fo.have_all:
+            continue
+        for r in fo.remotes:
+            if not (r.items and r.connected):
+                continue
+            key = f"{fo.id}/{r.name}"
+            active.add(key)
+            if not r.since:
+                remotes[key] = {"items": float(r.items), "size": float(r.size),
+                                "seq": float(r.seq), "since": now}
+    for key in [k for k in remotes if k not in active]:
+        del remotes[key]
 
 
 @dataclass
@@ -986,6 +1037,7 @@ class FolderFacts:
     paused: bool
     state: str
     error: str                              # Syncthing's own words for state "error"
+    have_all: bool                          # this host itself needs nothing in this folder
     need_bytes: int
     global_bytes: int
     errors: int
@@ -1119,32 +1171,35 @@ def link(c: JObj, seen: str) -> str:
     return "NOT connected, " + (f"last seen {when(seen)}" if seen[:4] > "1970" else "never seen")
 
 
-def gather(cfg: Config, api: Api, host: str) -> Facts:
+def gather(cfg: Config, api: Api, host: str, st: dict[str, dict[str, dict[str, float]]], now: float) -> Facts:
     PHASE[0] = "reading Syncthing's state"
-    st = api.obj("/rest/system/status")
-    my_id = jstr(st, "myID")
+    s = api.obj("/rest/system/status")
+    my_id = jstr(s, "myID")
     version = jstr(api.obj("/rest/system/version"), "version")
     conns = {k: jobj(v, "connection") for k, v in jobj(api.obj("/rest/system/connections").get("connections"),
                                                         "connections").items()}
     folders: list[FolderFacts] = []
     disks = disk_facts("the database", syncthing_home(cfg), jsub(api.obj("/rest/config/options"), "minHomeDiskFree"))
+    tracked = st["remotes"]
     for fo in sorted((jobj(x, "folder") for x in jlist(api.get("/rest/config/folders"))),
                      key=lambda o: jstr(o, "id")):
         fid = jstr(fo, "id")
         ds = api.obj(f"/rest/db/status?folder={fid}")
         errs = len(jlist(api.obj(f"/rest/folder/errors?folder={fid}").get("errors")))
+        have_all = jint(ds, "needTotalItems") == 0
         remotes: list[Remote] = []
         for x in jlist(fo.get("devices")):
             dev = jstr(jobj(x, "folder device"), "deviceID")
             if dev and dev != my_id:
-                remotes.append(remote(api, cfg.name_of(dev), fid, dev, conns.get(dev, {}).get("connected") is True,
-                                      jint(ds, "needTotalItems") == 0))
+                rname = cfg.name_of(dev)
+                remotes.append(remote(api, rname, fid, dev, conns.get(dev, {}), have_all,
+                                      tracked.get(f"{fid}/{rname}"), now))
         path = jstr(fo, "path")
         if fo.get("paused") is not True:
             disks += disk_facts(f"folder {fid}", path, jsub(fo, "minDiskFree"))
         folders.append(FolderFacts(
             id=fid, label=jstr(fo, "label"), path=path, type=jstr(fo, "type"), paused=fo.get("paused") is True,
-            state=jstr(ds, "state"), error=jstr(ds, "error"),
+            state=jstr(ds, "state"), error=jstr(ds, "error"), have_all=have_all,
             need_bytes=jint(ds, "needBytes"), global_bytes=jint(ds, "globalBytes"),
             errors=errs + (1 if jstr(ds, "state") == "error" else 0),
             changed=jstr(ds, "stateChanged"), files=(jint(ds, "localFiles"), jint(ds, "globalFiles")),
@@ -1153,9 +1208,9 @@ def gather(cfg: Config, api: Api, host: str) -> Facts:
     plan = make_plan(cfg, api, host, my_id) if cfg.devices.get(host) == my_id else None
     # Syncthing's own record of each address it dialled -- the truth, where the
     # config only says what it SHOULD dial (until --install, the two differ)
-    dialled = sorted(jsub(st, "lastDialStatus").items())
+    dialled = sorted(jsub(s, "lastDialStatus").items())
     dials = "; ".join(f"{a}: {jstr(jobj(v, 'dial status'), 'error') or 'ok'}" for a, v in dialled) or "no dial yet"
-    return Facts(host=host, my_id=my_id, version=version, uptime=jint(st, "uptime"), conns=conns,
+    return Facts(host=host, my_id=my_id, version=version, uptime=jint(s, "uptime"), conns=conns,
                  seen=last_seen(api), api=api.base, folders=folders, disks=disks, plan=plan, dials=dials,
                  offline=offline())
 
@@ -1247,13 +1302,17 @@ def render(cfg: Config, f: Facts, st: dict[str, dict[str, dict[str, float]]]) ->
             out(f" >>> folder {fo.id} ({fo.path}): DISABLED here{at} [paused=true] -- `{NAME} enable {fo.id}`")
             continue
         stalled = [r.name for r in fo.remotes if r.stalled]
+        syncing = [r.name for r in fo.remotes if r.connected and r.items and not r.stalled]
+        parts = ([f"stalled on {', '.join(stalled)}"] if stalled else []) + \
+                ([f"syncing to {', '.join(syncing)}"] if syncing else [])
         sync = (f"needs {human(fo.need_bytes)}" if fo.need_bytes else
-                f"complete here, stalled on {', '.join(stalled)}" if stalled else "in sync")
+                f"complete here, {'; '.join(parts)}" if parts else "in sync")
         out(f" >>> folder {fo.id} ({fo.path}): {fo.state}, {sync} [{fo.type}; "
             f"{human(fo.global_bytes)}; {fo.errors} error(s); {fo.conflicts} conflict(s)]")
         for r in fo.remotes:
             needs = f"; needs {r.need()}" if r.items else ""
-            out(f"    > {r.name}: {r.percent()} [{r.state or '?'}{needs}]" + (" -- stalled" if r.stalled else ""))
+            tag = " -- stalled" if r.stalled else " -- syncing" if r.connected and r.items else ""
+            out(f"    > {r.name}: {r.percent()} [{r.state or '?'}{needs}]{tag}")
         if OUT.vrb:
             out(f"    > files: {fo.files[0]} here, {fo.files[1]} in the cluster; state since {when(fo.changed)}")
         if OUT.vrb and fo.conflicts:
@@ -1304,7 +1363,7 @@ def cmd_status(cfg: Config) -> int:
     st = load_state(cfg)
     try:
         api = connect(cfg)
-        facts = gather(cfg, api, host)
+        facts = gather(cfg, api, host, st, time.time())
     except Down as e:
         out(f" >>> {host}: Syncthing NOT {'answering in time' if e.slow else 'running'}")
         return report(no_answer(cfg, e))
@@ -1330,14 +1389,15 @@ def alert(cmd: str, subject: str, body: str) -> None:
 def cmd_check(cfg: Config) -> int:
     host = this_host()
     st = load_state(cfg)
+    now = time.time()
     offline = ""
     try:
-        facts = gather(cfg, connect(cfg), host)
+        facts = gather(cfg, connect(cfg), host, st, now)
+        track_remotes(st, facts, now)
         conds, offline = conditions(cfg, facts), facts.offline
     except Down as e:
         conds = no_answer(cfg, e)
     PHASE[0] = "telling the conditions"
-    now = time.time()
     held: list[Condition] = []
     seen = st["conditions"]
     for c in conds:
@@ -1448,17 +1508,19 @@ def epoch(iso: str) -> float:
         return 0.0
 
 
-def print_need(r: Remote) -> None:
-    """Doctor's 3b line for one device: count, size and the oldest change, then up to five names."""
+def print_need(r: Remote, have_all: bool) -> None:
+    """Doctor's 3b line for one device: count and size (syncing, or unchanged since when stalled), then up to five names."""
     if not r.names:
         out(f"    > {r.name}: needs nothing")
         return
     count = f"{r.items} item(s), {human(r.size)}"
     if r.stalled:
-        out(f"    > {r.name}: connected, yet not taking them: still needs {count}, the oldest modified "
-            f"{when(r.oldest)}, which this host has -- look on {r.name}: `{NAME} doctor` there")
+        out(f"    > {r.name}: connected, yet not taking them: still needs {count}, unchanged since "
+            f"{fmt_ts(r.since)}, which this host has -- look on {r.name}: `{NAME} doctor` there")
+    elif r.connected and have_all:
+        out(f"    > {r.name}: syncing -- still needs {count}:")
     else:
-        out(f"    > {r.name}: still needs {count}, the oldest modified {when(r.oldest)}:")
+        out(f"    > {r.name}: still needs {count}:")
     for n in r.names:
         out(f"   > {n}")
 
@@ -1466,6 +1528,8 @@ def print_need(r: Remote) -> None:
 def cmd_doctor(cfg: Config, args: list[str]) -> int:
     """Why a folder is out of sync here: read-only, section by section."""
     api = connect(cfg)
+    st = load_state(cfg)
+    now = time.time()
     PHASE[0] = "examining the folders"
     my_id = jstr(api.obj("/rest/system/status"), "myID")
     conns = jsub(api.obj("/rest/system/connections"), "connections")
@@ -1492,9 +1556,11 @@ def cmd_doctor(cfg: Config, args: list[str]) -> int:
             out("    > none listed" + (f" -- yet {jint(ds, 'needFiles')} counted: a stale index, "
                                        f"`{NAME} rescan {fid}`" if jint(ds, "needFiles") else ""))
         out("  >> 3b what the others still need from here -- a connected device takes a change in seconds")
+        have_all = jint(ds, "needTotalItems") == 0
         for dev in remotes:
-            print_need(remote(api, cfg.name_of(dev), fid, dev, jsub(conns, dev).get("connected") is True,
-                              jint(ds, "needTotalItems") == 0))
+            rname = cfg.name_of(dev)
+            print_need(remote(api, rname, fid, dev, jsub(conns, dev), have_all,
+                              st["remotes"].get(f"{fid}/{rname}"), now), have_all)
         out("  >> 4 errors -- usually THE reason: permissions, space, a name the filesystem refuses")
         errs = jlist(api.obj(f"/rest/folder/errors?folder={fid}").get("errors"))
         for x in errs[:15]:
@@ -2454,6 +2520,7 @@ class Stub:
         self.gui: JObj = {"useTLS": False}
         self.needed: list[str] = []
         self.remote_needed: list[tuple[str, str]] = []   # /rest/db/remoteneed: (name, modified), 5 B each
+        self.remote_seq: int = 0                         # /rest/db/completion: remote's index sequence
         self.file_errors: dict[str, list[object]] = {}
         self.writes: list[tuple[str, str, object]] = []
         self.hang = 0.0                   # >0: each request is held this long, then dropped unanswered
@@ -2566,7 +2633,7 @@ class Stub:
                          "globalBytes": 4096, "error": self.error.get(fid, "")}
         if p == "/rest/db/completion":
             return 200, {"completion": 100, "remoteState": "valid", "needItems": len(self.remote_needed),
-                         "needBytes": 5 * len(self.remote_needed)}
+                         "needBytes": 5 * len(self.remote_needed), "sequence": self.remote_seq}
         if p == "/rest/folder/errors":
             return 200, {"folder": fid, "errors": self.file_errors.get(fid, [])}
         if p == "/rest/config/gui":
@@ -3136,6 +3203,9 @@ def t_alert_repeat(t: T) -> None:
             for rec in st["conditions"].values():
                 for k in rec:
                     rec[k] -= 3600
+            for rec in st["remotes"].values():
+                if "since" in rec:
+                    rec["since"] -= 3600
             with open(path, "w") as fh:
                 json.dump(st, fh)
         n = len(t.alerts())
@@ -3143,7 +3213,7 @@ def t_alert_repeat(t: T) -> None:
         mails += [f"{hour} {a.split('|')[1].split(': ')[-1]}" for a in t.alerts()[n:] if a.startswith("later|")]
     t.is_("13 h of disk-low: ALERT_LATER at 0, 6 and 12 h", [m for m in mails if m.endswith(" disk-low")],
           ["0 disk-low", "6 disk-low", "12 disk-low"])
-    t.is_("...a stall held as long: once", [m for m in mails if m.endswith(" stall")], ["0 stall"])
+    t.is_("...a stall held as long: once", [m for m in mails if m.endswith(" stall")], ["1 stall"])
     later = [a for a in t.alerts() if a.startswith(f"later|{NAME} {t.host}: disk-low|")]
     t.has("...each mail says it repeats", later[-1], "; told again every 6h 0m while it holds (ALERT_REPEAT)")
     t.is_("...the stall's does not", any("ALERT_REPEAT" in a for a in t.alerts() if "stall|" in a), False)
@@ -3641,7 +3711,7 @@ def t_doctor(t: T) -> None:
     rc, o, _ = t.run("doctor")
     t.is_("doctor: rc 0, nothing written", (rc, len(t.stub.writes) - n), (0, 0))
     for part in ("  >> 1 connection", "    > hubx [HUBHUBH]: connected via 192.0.2.1:22000", "   > a.txt",
-                 "   > b/c.txt", "    > hubx: still needs 1 item(s), 5 B, the oldest modified 2026-10-26 08:00:\n",
+                 "   > b/c.txt", "    > hubx: still needs 1 item(s), 5 B:\n",
                  "   > d.txt", "   > x/y: permission denied",
                  "e.sync-conflict-20261026-101010-HUBHUBH.txt", "   > .git", "  >> 7 disk space", "  >> 8 clock"):
         t.has(f"...{part.strip()}", o, part)
@@ -3650,59 +3720,111 @@ def t_doctor(t: T) -> None:
     t.is_("doctor of an unknown folder: rc 2", (rc, "it has: data" in e), (2, True))
 
 
+def age_remotes(t: T, seconds: float) -> float:
+    """Move state.json's remote-progress timestamps back by SECONDS; return the aged `since`."""
+    path = t.p("state", "state.json")
+    with open(path) as fh:
+        st = cast(dict[str, dict[str, dict[str, float]]], json.load(fh))
+    aged = 0.0
+    for rec in st["remotes"].values():
+        rec["since"] -= seconds
+        aged = rec["since"]
+    with open(path, "w") as fh:
+        json.dump(st, fh)
+    return aged
+
+
 def t_doctor_stall(t: T) -> None:
-    # the hub, 2026-12-18 23:57: a peer connected since 19:26, yet it took none of the hub's changes after
-    # 23:53; doctor said only '<peer>: still needs 5+:' -- its times, the names neutral
+    # 2026-12-25: 317 photos copied with old mtimes (hours/days old) were called a stall from second 1;
+    # 2026-12-19: a connected peer took nothing for 3.5 h -- stall must judge progress, never file mtime.
     t.run("--install")
     t.hub_up()
-    t.stub.remote_needed = [(",hub/a.prompts.tsv", "2026-12-19T00:04:15.792368492+01:00"),
-                            (",hub/b.prompts.tsv", "2026-12-18T23:53:59.387841416+01:00"),
-                            (",hub/my-rollout/a.ticks", "2026-12-19T00:04:09.855114117+01:00")]
-    stalled = ("    > hubx: connected, yet not taking them: still needs 3 item(s), 15 B, the oldest modified "
-               "2026-12-18 23:53, which this host has -- look on hubx: `my-syncthing doctor` there\n")
+    t.stub.remote_needed = [(",state/a.tsv", "2026-12-19T00:04:15+01:00"),
+                            (",state/b.tsv", "2026-12-18T23:53:59+01:00"),
+                            (",state/c.tsv", "2026-12-19T00:04:09+01:00")]
+    t.has("freshly copied files with old dates: syncing, never a stall on first sight", t.run("doctor")[1],
+          "    > hubx: syncing -- still needs 3 item(s), 15 B:\n")
+    t.run("check")
+    age_remotes(t, STALL_S - 60)
+    t.has("9 min without progress: still syncing, not a stall yet", t.run("doctor")[1],
+          "    > hubx: syncing -- still needs 3 item(s), 15 B:\n")
+    since = age_remotes(t, 120)
+    stalled = (f"    > hubx: connected, yet not taking them: still needs 3 item(s), 15 B, unchanged since "
+               f"{fmt_ts(since)}, which this host has -- look on hubx: `my-syncthing doctor` there\n")
     o = t.run("doctor")[1]
-    t.has("connected, this host has them all, the oldest 10+ minutes old: a stall, named with its time", o, stalled)
-    t.has("...the files still listed", o, "   > ,hub/my-rollout/a.ticks\n")
-    fresh = time.strftime("%Y-%m-%dT%H:%M:%S.5+00:00", time.gmtime(time.time() - 30))
-    t.stub.remote_needed = [("new.txt", fresh)]
-    t.has("the oldest changed 30 s ago: still being taken, no stall", t.run("doctor")[1],
-          f"    > hubx: still needs 1 item(s), 5 B, the oldest modified {when(fresh)}:\n")
-    t.stub.remote_needed = [("d.txt", "2026-12-18T23:53:59+01:00")]
+    t.has("11 min without progress: a stall, named with when it stopped moving", o, stalled)
+    t.has("...the files still listed", o, "   > ,state/c.tsv\n")
+    t.stub.remote_needed = t.stub.remote_needed[:2]
+    t.has("peer shrinks its need: syncing again, no stall", t.run("doctor")[1],
+          "    > hubx: syncing -- still needs 2 item(s), 10 B:\n")
+    t.stub.remote_needed = [(",state/a.tsv", "2026-12-18T23:53:59+01:00"),
+                            (",state/b.tsv", "2026-12-18T23:53:59+01:00"),
+                            (",state/c.tsv", "2026-12-18T23:53:59+01:00")]
     t.hub_up(False)
     t.has("not connected: nothing to take them by, no stall", t.run("doctor")[1],
-          "    > hubx: still needs 1 item(s), 5 B, the oldest modified 2026-12-18 23:53:\n")
+          "    > hubx: still needs 3 item(s), 15 B:\n")
     t.hub_up()
     t.stub.needed = ["d.txt"]
     t.has("this host lacks files too: the others may wait on it, no stall", t.run("doctor")[1],
-          "    > hubx: still needs 1 item(s), 5 B, the oldest modified 2026-12-18 23:53:\n")
+          "    > hubx: still needs 3 item(s), 15 B:\n")
 
 
 def t_status_stall(t: T) -> None:
-    # ada, 2026-12-19 13:48: status said 'idle, in sync' and '> horse: 100% [valid]' (8 items, 6.4 MB of
-    # 40.6 GB rounded up) while doctor named horse connected, yet not taking them since 10:12; the
-    # check agent never alerted -- the stub's completion is 100 outright, the rounding at its worst
+    # 2026-12-25: 317 pictures copied with dates kept (oldest 7 h old) while the peer actively pulled
+    # them (192 -> 162 items) were falsely reported as a stall; 2026-12-19: a peer that took nothing
+    # for 10+ minutes while local files kept changing IS a stall (even with completion rounded to 100%).
     t.run("--install")
     t.hub_up()
-    t.stub.remote_needed = [("a.tsv", "2026-12-19T10:12:41.5+01:00"), ("b.tsv", "2026-12-19T13:40:02+01:00")]
+    t.stub.remote_seq = 100
+    t.stub.remote_needed = [("pic1.jpg", "2026-12-24T17:46:00+01:00"),
+                            ("pic2.jpg", "2026-12-24T17:46:01+01:00"),
+                            ("pic3.jpg", "2026-12-24T17:46:02+01:00")]
     rc, o, e = t.run("status")
-    t.is_("a connected peer that takes nothing for 10+ minutes: rc 1, a stall on stderr", (rc, e),
-          (1, "!!! stall: data: hubx connected, yet not taking them: needs 2 item(s), 10 B since 2026-12-19 10:12, "
-              "which this host has -- `my-syncthing doctor` on hubx\n"))
-    t.has("...the peer's line: never 100% while it needs an item, its need beside", o,
-          "    > hubx: 99% [valid; needs 2 item(s), 10 B since 2026-12-19 10:12] -- stalled\n")
+    t.is_("fresh copy with old file dates: syncing with what is left, no stall, healthy",
+          (rc, e, "complete here, syncing to hubx [" in o,
+           "    > hubx: 99% [valid; needs 3 item(s), 15 B] -- syncing\n" in o, "17:46" in o + e),
+          (0, "", True, True, False))
+    rc, _, e = t.run("check")
+    t.is_("first check on fresh copy: no stall, no alert", (rc, e, len(t.alerts())), (0, "", 0))
+    age_remotes(t, STALL_S + 60)
+    # Peer takes one picture (need shrinks 3 -> 2, seq advances 100 -> 101): still syncing, no stall
+    t.stub.remote_needed = t.stub.remote_needed[1:]
+    t.stub.remote_seq = 101
+    rc, o, e = t.run("check")
+    t.is_("peer making progress (items shrunk, seq moved): no stall, no alert",
+          (rc, e, len(t.alerts())), (0, "", 0))
+    # Peer takes another while more files arrive (items grow 2 -> 3, yet seq moves 101 -> 102): still syncing
+    age_remotes(t, STALL_S + 60)
+    t.stub.remote_needed = [("pic2.jpg", "2026-12-24T17:46:01+01:00"),
+                            ("pic3.jpg", "2026-12-24T17:46:02+01:00"),
+                            ("pic4.jpg", "2026-12-24T17:46:03+01:00")]
+    t.stub.remote_seq = 102
+    rc, o, e = t.run("status")
+    t.is_("peer taking files while more arrive (seq moved): still syncing, no stall",
+          (rc, e, "-- syncing\n" in o), (0, "", True))
+    t.run("check")
+    # Now peer stops taking anything for 10+ minutes (seq stuck at 102) even as local files grow 3 -> 4
+    since = age_remotes(t, STALL_S + 60)
+    t.stub.remote_needed.append(("pic5.jpg", "2026-12-24T17:46:04+01:00"))
+    rc, o, e = t.run("status")
+    t.is_("connected peer taking nothing for 10+ min (even as local files grow): rc 1, stall on stderr", (rc, e),
+          (1, (f"!!! stall: data: hubx connected, yet not taking them: needs 4 item(s), 20 B, unchanged since "
+               f"{fmt_ts(since)}, which this host has -- `my-syncthing doctor` on hubx\n")))
+    t.has("...the peer's line: never 100%, unchanged since when it stalled", o,
+          f"    > hubx: 99% [valid; needs 4 item(s), 20 B, unchanged since {fmt_ts(since)}] -- stalled\n")
     t.has("...the folder is not 'in sync'", o, f" >>> folder data ({t.p('data')}): idle, complete here, "
           "stalled on hubx [")
-    rc, o, e = t.run("check")
+    rc, _, _ = t.run("check")
     t.is_("check: told at once through ALERT_NOW", (rc, [a.split("|")[:2] for a in t.alerts()]),
           (1, [["now", f"{NAME} {t.host}: stall"]]))
-    fresh = time.strftime("%Y-%m-%dT%H:%M:%S.5+00:00", time.gmtime(time.time() - 30))
-    t.stub.remote_needed = [("new.txt", fresh)]
-    rc, o, e = t.run("status")
-    t.is_("the oldest changed 30 s ago: being taken -- its need shown, no stall, healthy",
-          (rc, e, f"    > hubx: 99% [valid; needs 1 item(s), 5 B since {when(fresh)}]\n" in o, "in sync [" in o),
-          (0, "", True, True))
+    # Fresh reconnect resets the stall clock even before the next check
+    t.stub.conns[ID_HUB]["startedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 5))
+    t.is_("freshly reconnected peer: stall clock resets, syncing", t.run("status")[0], 0)
     t.stub.remote_needed = []
-    t.has("nothing needed: 100%, as before", t.run("status")[1], "    > hubx: 100% [valid]\n")
+    t.run("check")
+    rc, o, e = t.run("status")
+    t.is_("nothing needed: in sync, 100%, as before",
+          (rc, e, "in sync [" in o, "    > hubx: 100% [valid]\n" in o), (0, "", True, True))
 
 
 def t_rescan_restart(t: T) -> None:

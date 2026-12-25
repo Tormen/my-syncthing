@@ -187,24 +187,26 @@ folder name, both act on every folder of the host.
 
 Per folder: state, completion per device, bytes needed, errors, conflict
 files. A device that still needs something says what beside its percentage,
-which is never 100% then (`horse: 99% [valid; needs 8 item(s), 6.4 MB since
-2026-12-19 10:12]`: Syncthing's completion counts bytes, so 6.4 MB of 40.6 GB
-rounds to 100). Per host: the hub connection -- on the hub, every device's --
-(`connected via <address> since <time>`, or `NOT connected, last seen <time>`,
-`never seen` for a device Syncthing never met), the Syncthing version, and
-the settings `--install` would change. `diag devices` prints Syncthing's own
-record of when it last saw each device, as JSON: what a script asks to know
-whether a device connected since some moment, where `connected` only says
-how it is right now.
+which is never 100% then (`peer: 99% [valid; needs 8 item(s), 6.4 MB] -- syncing`,
+or `unchanged since 2026-12-19 10:12] -- stalled`: Syncthing's completion counts
+bytes, so 6.4 MB of 40.6 GB rounds to 100). Per host: the hub connection -- on
+the hub, every device's -- (`connected via <address> since <time>`, or
+`NOT connected, last seen <time>`, `never seen` for a device Syncthing never
+met), the Syncthing version, and the settings `--install` would change.
+`diag devices` prints Syncthing's own record of when it last saw each device,
+as JSON: what a script asks to know whether a device connected since some
+moment, where `connected` only says how it is right now.
 
 Conditions (`CONDITIONS` picks): `not-running` (Syncthing refused or missing:
 at once), `not-answering` (it runs but stays silent for 20s -- starved or busy
 with a scan, say: only when the next check finds it so too), `hub-unreachable` (after
 `HUB_GRACE`), `folder-error` (with Syncthing's own error text), `disk-low`,
 `conflicts`, `out-of-sync` (after `SYNC_GRACE`), `stall` (a device connected,
-while this host has it all, yet lacking a change 10 minutes old -- doctor's
-"not taking them"; the folder then reads `complete here, stalled on <device>`,
-not `in sync`), `drift` (a setting not as configured).
+while this host has it all, yet making no progress -- its index sequence does
+not move and its need does not shrink -- for 10 minutes, tracked across `check`
+runs in `state.json`; doctor's "not taking them"; the folder then reads
+`complete here, stalled on <device>`, or `complete here, syncing to <device>`
+while it is taking them, not `in sync`), `drift` (a setting not as configured).
 
 `hub-unreachable` is not told while this machine is offline: it has no route
 out, or it is a Mac in a dark wake (`pmset -g systemstate` lists no
@@ -238,11 +240,12 @@ four times a day until it is freed. `--test-mail` sends one test through
 `doctor [<FOLDER>]` explains, read-only, why a folder is out of sync here:
 1 the connection to each of its devices, 2 the state, 3 the files still
 needed here (what "out of sync" refers to) and 3b what the others still
-need from here -- how many, how much, the oldest change; a device that is
-connected, while this host has it all, yet lacks a change 10 minutes old
-is said to be not taking them: look on that device --, 4 the per-file errors -- usually THE reason --, 5 conflict
-files, 6 the ignores (a file ignored here never arrives, by design), 7 disk
-space and Syncthing's reserve, 8 the clock.
+need from here -- how many and how much; a device that is connected, while
+this host has it all, yet making no progress for 10 minutes is said to be
+not taking them (with when it stopped moving): look on that device --, 4 the
+per-file errors -- usually THE reason --, 5 conflict files, 6 the ignores (a
+file ignored here never arrives, by design), 7 disk space and Syncthing's
+reserve, 8 the clock.
 
 The remedies, least invasive first:
 
