@@ -36,7 +36,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import Final, NoReturn, cast
 
 NAME: Final = "my-syncthing"
@@ -518,7 +518,7 @@ def load_state(cfg: Config) -> dict[str, dict[str, dict[str, float]]]:
         with open(path) as fh:
             data = json.load(fh)
     except FileNotFoundError:
-        return {"conditions": {}, "disabled": {}, "remotes": {}}
+        return {"conditions": {}, "disabled": {}, "remotes": {}, "starting": {}}
     except (OSError, ValueError) as e:
         err("00021", f"cannot read my state '{path}': {e}")
     if not isinstance(data, dict):
@@ -527,6 +527,7 @@ def load_state(cfg: Config) -> dict[str, dict[str, dict[str, float]]]:
     st.setdefault("conditions", {})
     st.setdefault("disabled", {})
     st.setdefault("remotes", {})
+    st.setdefault("starting", {})
     return st
 
 
@@ -821,7 +822,7 @@ def local_changes(api: Api, fid: str) -> int:
     return sum(len(jlist(x)) for x in o.values())
 
 
-def make_plan(cfg: Config, api: Api, host: str, my_id: str) -> Plan:
+def make_plan(cfg: Config, api: Api, host: str, my_id: str, starting: Collection[str] = ()) -> Plan:
     p = Plan()
     is_hub = host == cfg.hub
     # options: where it listens, and nothing that calls home
@@ -909,6 +910,9 @@ def make_plan(cfg: Config, api: Api, host: str, my_id: str) -> Plan:
         if [x for x in ign if isinstance(x, str)] != list(f.ignore):
             p.changes.append(Change("POST", f"/rest/db/ignores?folder={f.id}", {"ignore": list(f.ignore)},
                                     f"folder {f.id}: ignores -> {', '.join(f.ignore) or 'none'}"))
+        if h.get("paused") is True and h.get("path") == path and f.id in starting:
+            p.changes.append(Change("PATCH", f"/rest/config/folders/{f.id}", {"paused": False},
+                                    f"folder {f.id}: started, its ignores in place"))
         if jstr(h, "type") == "receiveonly" and h.get("paused") is not True:
             st = jstr(api.obj(f"/rest/db/status?folder={f.id}"), "state")
             n = local_changes(api, f.id)
@@ -1205,7 +1209,7 @@ def gather(cfg: Config, api: Api, host: str, st: dict[str, dict[str, dict[str, f
             changed=jstr(ds, "stateChanged"), files=(jint(ds, "localFiles"), jint(ds, "globalFiles")),
             conflicts=count_conflicts(path) if "conflicts" in cfg.conditions and os.path.isdir(path) else 0,
             remotes=remotes))
-    plan = make_plan(cfg, api, host, my_id) if cfg.devices.get(host) == my_id else None
+    plan = make_plan(cfg, api, host, my_id, st["starting"]) if cfg.devices.get(host) == my_id else None
     # Syncthing's own record of each address it dialled -- the truth, where the
     # config only says what it SHOULD dial (until --install, the two differ)
     dialled = sorted(jsub(s, "lastDialStatus").items())
@@ -1297,6 +1301,10 @@ def render(cfg: Config, f: Facts, st: dict[str, dict[str, dict[str, float]]]) ->
         out(f"    > hub {cfg.hub}: {link(c, f.seen.get(hub, ''))}{away}")
     for fo in f.folders:
         if fo.paused:
+            if fo.id in st["starting"]:
+                out(f" >>> folder {fo.id} ({fo.path}): paused by an interrupted `--install` [paused=true] "
+                    f"-- `{NAME} --install`")
+                continue
             since = st["disabled"].get(fo.id, {}).get("at")
             at = time.strftime(" since %Y-%m-%d %H:%M", time.localtime(since)) if since else ""
             out(f" >>> folder {fo.id} ({fo.path}): DISABLED here{at} [paused=true] -- `{NAME} enable {fo.id}`")
@@ -1394,6 +1402,9 @@ def cmd_check(cfg: Config) -> int:
     try:
         facts = gather(cfg, connect(cfg), host, st, now)
         track_remotes(st, facts, now)
+        paused_now = {fo.id for fo in facts.folders if fo.paused}
+        for fid in [x for x in st["starting"] if x not in paused_now]:
+            del st["starting"][fid]
         conds, offline = conditions(cfg, facts), facts.offline
     except Down as e:
         conds = no_answer(cfg, e)
@@ -1455,7 +1466,13 @@ def cmd_pause(cfg: Config, args: list[str], paused: bool) -> int:
     st = load_state(cfg)
     verb = "disabled" if paused else "enabled"
     for n in names:
+        was_starting = st["starting"].pop(n, None) is not None
         if (have[n].get("paused") is True) == paused:
+            if paused and was_starting:
+                st["disabled"][n] = {"at": time.time()}
+                out(f" >>> folder {n}: disabled here [paused=true] "
+                    f"-- the other hosts go on; `{NAME} enable {n}` syncs it again")
+                continue
             out(f" >>> folder {n}: already {verb} here [paused={'true' if paused else 'false'}]")
             continue
         api.write(Change("PATCH", f"/rest/config/folders/{n}", {"paused": paused}, ""))
@@ -1715,7 +1732,7 @@ def cmd_diag(cfg: Config, args: list[str]) -> int:
         if cfg.devices.get(this_host()) != my_id:
             out(f"this host is not in the config: DEVICE_{this_host()}={my_id}")
             return 1
-        p = make_plan(cfg, api, this_host(), my_id)
+        p = make_plan(cfg, api, this_host(), my_id, load_state(cfg)["starting"])
         for c in p.changes:
             out(f"{c.why}\n    {c.method} {c.path} {json.dumps(c.body)}")
         if p.cert:
@@ -2028,10 +2045,26 @@ def cmd_install(cfg: Config) -> int:
     if host != cfg.hub and cfg.hub not in cfg.devices:
         err("00058", f"the hub {cfg.hub} has no DEVICE_ line -- its --install prints it")
     PHASE[0] = "making this host match the config"
-    plan = make_plan(cfg, api, host, my_id)
+    st = load_state(cfg)
+    plan = make_plan(cfg, api, host, my_id, st["starting"])
     for c in plan.changes:
         out(f"    > {c.why}")
+        fid = c.path.rsplit("/", 1)[1] if c.path.startswith("/rest/config/folders/") else ""
+        body: JObj = jobj(c.body, "folder change") if fid else {}
+        if fid and c.method == "PUT" and body.get("paused") is True:
+            st["starting"][fid] = {"at": time.time()}
+            save_state(cfg, st)
         api.write(c)
+        if fid and c.method == "PATCH" and body.get("paused") is False and st["starting"].pop(fid, None) is not None:
+            save_state(cfg, st)
+    if st["starting"] and not OUT.simulate:
+        paused_now = {jstr(o, "id") for o in (jobj(x, "folder") for x in jlist(api.get("/rest/config/folders")))
+                      if o.get("paused") is True}
+        stale = [fid for fid in st["starting"] if fid not in paused_now]
+        if stale:
+            for fid in stale:
+                del st["starting"][fid]
+            save_state(cfg, st)
     for n in plan.notes:
         out(f"    > {n}")
     for b in plan.blocked:
@@ -2523,6 +2556,7 @@ class Stub:
         self.remote_seq: int = 0                         # /rest/db/completion: remote's index sequence
         self.file_errors: dict[str, list[object]] = {}
         self.writes: list[tuple[str, str, object]] = []
+        self.fail_once: dict[tuple[str, str], int] = {}
         self.hang = 0.0                   # >0: each request is held this long, then dropped unanswered
         self.hang_paths: set[str] = set() # non-empty: only these paths hang (after handle() records writes)
         self.port = 0
@@ -2590,6 +2624,9 @@ class Stub:
         fid = q.get("folder", "")
         if method != "GET":
             self.writes.append((method, raw, body))
+        if self.fail_once.get((method, p), 0) > 0:
+            self.fail_once[(method, p)] -= 1
+            return 500, {"error": "refused by the test"}
         if (method, p) == ("GET", "/rest/system/ping"):
             return 200, {"ping": "pong"}
         if (method, p) == ("GET", "/rest/system/status"):
@@ -2884,6 +2921,125 @@ def t_install(t: T) -> None:
     t.is_("a second --install changes nothing", (rc, len(t.stub.writes) - n), (0, 0))
     t.has("...and says so", o, "nothing to change")
     t.has("...naming why the folder stays receive-only", o, "stays receiveonly -- 2 local change(s)")
+
+
+def t_install_resume(t: T) -> None:
+    # 1. Real case (989aba, 2026-12-29): --install adds hub_files paused, then POST ignores fails;
+    #    a resumed --install sets the ignores and finishes starting it.
+    os.makedirs(t.p("hub_files"))
+    t.conf(FOLDER_hub_files=f"{t.p('hub_files')} hosts=hubx,{t.host} ignore=(?d).DS_Store")
+    t.run("--install")
+    t.stub.folders = [f for f in t.stub.folders if f.get("id") != "hub_files"]
+    t.stub.ignores.pop("hub_files", None)
+    t.stub.fail_once[("POST", "/rest/db/ignores")] = 1
+    rc, _, e = t.run("--install")
+    t.is_("stopped at ignores: rc 2, folder added paused, ignores not written yet",
+          (rc, t.stub.folder("hub_files").get("paused"), t.stub.ignores.get("hub_files"), "500" in e),
+          (2, True, None, True))
+    t.hub_up()
+    rc, o, e = t.run("status")
+    t.is_("status names the interrupted --install and plans the start as drift (not DISABLED)",
+          (rc, "paused by an interrupted `--install`" in o, "DISABLED here" in o,
+           "folder hub_files: started, its ignores in place" in o, "!!! drift:" in e),
+          (1, True, False, True, True))
+    rc, o, _ = t.run("diag", "plan")
+    t.has("diag plan lists the resume unpause", o, "folder hub_files: started, its ignores in place")
+    n = len(t.stub.writes)
+    rc, _, _ = t.run("-S", "--install")
+    t.is_("-S --install leaves the interrupted folder paused and writes nothing",
+          (rc, len(t.stub.writes) - n, t.stub.folder("hub_files").get("paused")), (0, 0, True))
+    n = len(t.stub.writes)
+    rc, o, _ = t.run("--install")
+    w = [(m, path.split("?")[0]) for m, path, _ in t.stub.writes[n:]
+         if "hub_files" in path]
+    t.is_("resumed --install: rc 0, writes ignores then unpauses",
+          (rc, w, t.stub.folder("hub_files").get("paused"), t.stub.ignores.get("hub_files")),
+          (0, [("POST", "/rest/db/ignores"), ("PATCH", "/rest/config/folders/hub_files")],
+           False, ["(?d).DS_Store"]))
+    rc, o, e = t.run("status")
+    t.is_("status after resume: running, as configured, healthy",
+          (rc, f" >>> folder hub_files ({t.p('hub_files')}): idle, in sync" in o, "DISABLED here" in o,
+           "settings: as configured [0 changes]" in o, e),
+          (0, True, False, True, ""))
+    n = len(t.stub.writes)
+    rc, o, _ = t.run("--install")
+    t.is_("third --install: nothing to change", (rc, len(t.stub.writes) - n, "nothing to change" in o), (0, 0, True))
+
+    # 2. Stopped after ignores succeeded, on the unpause PATCH itself
+    os.makedirs(t.p("hub2"))
+    t.conf(FOLDER_hub_files=f"{t.p('hub_files')} hosts=hubx,{t.host} ignore=(?d).DS_Store",
+           FOLDER_hub2=f"{t.p('hub2')} hosts=hubx,{t.host} ignore=(?d).DS_Store")
+    t.stub.fail_once[("PATCH", "/rest/config/folders/hub2")] = 1
+    rc, _, _ = t.run("--install")
+    t.is_("stopped at unpause PATCH: rc 2, ignores set, folder still paused",
+          (rc, t.stub.folder("hub2").get("paused"), t.stub.ignores.get("hub2")), (2, True, ["(?d).DS_Store"]))
+    rc, _, _ = t.run("--install")
+    t.is_("resumed --install after PATCH failure: unpauses hub2",
+          (rc, t.stub.folder("hub2").get("paused")), (0, False))
+
+    # 3. User-paused folders MUST stay paused: both `disable` and a manual pause in Syncthing
+    t.run("disable", "hub_files")
+    t.stub.folder("hub2")["paused"] = True     # paused manually in Syncthing, never in state.json
+    n = len(t.stub.writes)
+    rc, o, _ = t.run("--install")
+    t.is_("disable and manual Syncthing pause both stay paused across --install",
+          (rc, len(t.stub.writes) - n, t.stub.folder("hub_files").get("paused"),
+           t.stub.folder("hub2").get("paused"), "nothing to change" in o),
+          (0, 0, True, True, True))
+    rc, o, _ = t.run("status")
+    t.is_("status shows manually paused folder as DISABLED and healthy",
+          (rc, f" >>> folder hub2 ({t.p('hub2')}): DISABLED here [paused=true]" in o,
+           "settings: as configured [0 changes]" in o),
+          (0, True, True))
+
+    # 4. Interrupted --install followed by explicit `disable` hands ownership to user (stays paused)
+    os.makedirs(t.p("hub3"))
+    t.conf(FOLDER_hub_files=f"{t.p('hub_files')} hosts=hubx,{t.host} ignore=(?d).DS_Store",
+           FOLDER_hub2=f"{t.p('hub2')} hosts=hubx,{t.host} ignore=(?d).DS_Store",
+           FOLDER_hub3=f"{t.p('hub3')} hosts=hubx,{t.host} ignore=(?d).DS_Store")
+    t.stub.fail_once[("POST", "/rest/db/ignores")] = 1
+    t.run("--install")
+    rc, o, _ = t.run("disable", "hub3")
+    t.is_("disable after interrupted --install claims the pause",
+          (rc, "disabled here [paused=true]" in o), (0, True))
+    t.run("--install")
+    t.is_("...and --install then sets ignores while keeping hub3 paused",
+          (t.stub.ignores.get("hub3"), t.stub.folder("hub3").get("paused")), (["(?d).DS_Store"], True))
+
+    # 5. Stale starting entry (crash after PATCH paused=False, before state save) is pruned
+    t.run("enable", "hub3")
+    st_path = t.p("state", "state.json")
+    with open(st_path) as fh:
+        st_data = json.load(fh)
+    st_data["starting"] = {"hub3": {"at": 1.0}}
+    with open(st_path, "w") as fh:
+        json.dump(st_data, fh)
+    rc, _, _ = t.run("--install")
+    with open(st_path) as fh:
+        st_after = jobj(json.load(fh), "state")
+    t.is_("stale starting entry for a running folder is pruned by --install",
+          (rc, st_after.get("starting") == {}), (0, True))
+    t.stub.folder("hub3")["paused"] = True
+    n = len(t.stub.writes)
+    t.run("--install")
+    t.is_("...so a later manual pause is not undone", (len(t.stub.writes) - n, t.stub.folder("hub3").get("paused")),
+          (0, True))
+
+    # 6. Interrupted --install followed by explicit `enable` starts the folder and clears starting
+    os.makedirs(t.p("hub4"))
+    t.conf(FOLDER_hub_files=f"{t.p('hub_files')} hosts=hubx,{t.host} ignore=(?d).DS_Store",
+           FOLDER_hub2=f"{t.p('hub2')} hosts=hubx,{t.host} ignore=(?d).DS_Store",
+           FOLDER_hub3=f"{t.p('hub3')} hosts=hubx,{t.host} ignore=(?d).DS_Store",
+           FOLDER_hub4=f"{t.p('hub4')} hosts=hubx,{t.host} ignore=(?d).DS_Store")
+    t.stub.fail_once[("POST", "/rest/db/ignores")] = 1
+    t.run("--install")
+    rc, o, _ = t.run("enable", "hub4")
+    with open(st_path) as fh:
+        st_en = jobj(json.load(fh), "state")
+    t.is_("enable after interrupted --install starts it and clears starting",
+          (rc, "enabled here [paused=false]" in o, t.stub.folder("hub4").get("paused"),
+           "hub4" in jsub(st_en, "starting")),
+          (0, True, False, False))
 
 
 def t_receiveonly(t: T) -> None:
@@ -4012,6 +4168,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("config: --create-config, bad lines, a missing file", t_config),
     ("config: the site file's search and offer directories, read never run", t_config_offer),
     ("--install: settings, devices, folder, ignores; the second run changes nothing", t_install),
+    ("--install: resuming after stopping between adding a folder paused and starting it", t_install_resume),
     ("--install: receive-only until scanned and nothing differs", t_receiveonly),
     ("--install: an unknown host introduces itself", t_unknown_host),
     ("status: facts, raw values, the usage, -V, -Q", t_status),

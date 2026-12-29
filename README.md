@@ -127,7 +127,9 @@ a second run prints nothing to change.
 5. **Devices**: on the hub every device of the config, on a peer the hub;
    folders are never accepted automatically.
 6. **Folders** this host is named in, with their options and `.stignore`. A
-   new folder is added paused, gets its ignores, then starts. On a peer,
+   new folder is added paused, gets its ignores, then starts (if `--install`
+   stops in between, `state.json` records it so the next `--install` finishes
+   starting it; a folder paused by `disable` or in Syncthing stays paused). On a peer,
    one whose directory already holds data starts **receive-only**: it sends
    nothing until its first scan is done and nothing differs from the hub's
    copy; the next `--install` then makes it send-and-receive, or says how
