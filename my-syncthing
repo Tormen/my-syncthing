@@ -1803,10 +1803,10 @@ def serve_args(cfg: Config, binary: str) -> list[str]:
         [f"--home={syncthing_home(cfg)}"] if cfg.syncthing_home else [])
 
 
-def launchd_load(domain: str, label: str, path: str, changed: bool) -> None:
+def launchd_load(domain: str, label: str, path: str, changed: bool) -> bool:
     loaded = run(["launchctl", "print", f"{domain}/{label}"]).returncode == 0
     if loaded and not changed:
-        return
+        return False
     if loaded:
         run(["launchctl", "bootout", f"{domain}/{label}"], "reload: its file changed", changes=True)
         # launchd lets go of it a moment AFTER bootout returns; a bootstrap
@@ -1815,9 +1815,12 @@ def launchd_load(domain: str, label: str, path: str, changed: bool) -> None:
         while not OUT.simulate and time.time() < end and \
                 run(["launchctl", "print", f"{domain}/{label}"]).returncode == 0:
             time.sleep(0.5)
+    elif not changed:
+        out(f"    > {label}: started (was not loaded)")
     p = run(["launchctl", "bootstrap", domain, path], "start it", changes=True)
     if p.returncode != 0:
         err("00042", f"launchctl bootstrap {domain} {path} failed [rc {p.returncode}]: {p.stderr.strip()}")
+    return True
 
 
 LOAD: Final = "my-load"       # whose CPU budget every launchd job starts in -- optional
@@ -1946,9 +1949,10 @@ def app_running() -> bool:
     return ON_MAC and run(["pgrep", "-f", "Syncthing.app/Contents/Resources/syncthing/syncthing"]).returncode == 0
 
 
-def ensure_service(cfg: Config, kind: str) -> bool:
-    """Syncthing installed, its identity there, its service running. True when started now."""
+def ensure_service(cfg: Config, kind: str) -> int:
+    """Syncthing installed, its identity there, its service running. Count of changes made."""
     PHASE[0] = "installing Syncthing"
+    changes = 0
     binary = syncthing_bin()
     if not binary:
         brew = shutil.which("brew") if ON_MAC else ""
@@ -1960,6 +1964,7 @@ def ensure_service(cfg: Config, kind: str) -> bool:
             err("00049", f"brew install syncthing failed [rc {p.returncode}]")
         binary = syncthing_bin() or "syncthing"
         out(f"    > syncthing installed (it was missing) [{binary}]")
+        changes += 1
     if app_running():
         err("00050", "Syncthing.app is running -- quit it (menu bar icon > Quit) and remove it from "
             "System Settings > General > Login Items, then run --install again: the service replaces it "
@@ -1971,13 +1976,14 @@ def ensure_service(cfg: Config, kind: str) -> bool:
         if p.returncode != 0:
             err("00051", f"syncthing generate failed [rc {p.returncode}]: {p.stderr.strip()}")
         out(f"    > {home}: identity and config created (there was none)")
+        changes += 1
     if kind == "daemon":
         ok = run(["launchctl", "print", f"system/{LABEL}"]).returncode == 0 if ON_MAC else \
             run(["systemctl", "is-active", f"syncthing@{this_user()}.service"]).stdout.strip() == "active"
         if not ok:
             err("00052", f"SERVICE=daemon: the boot-time service is not installed -- needs root, once:\n"
                 f"        > {NAME} --install          (as root)\n    then `{NAME} --install` again as {this_user()}")
-        return False
+        return changes
     if ON_MAC:
         path = os.path.expanduser(f"~/Library/LaunchAgents/{LABEL}.plist")
         log = os.path.join(state_dir(cfg), "syncthing.log")
@@ -1985,19 +1991,20 @@ def ensure_service(cfg: Config, kind: str) -> bool:
             "StandardOutPath": log, "StandardErrorPath": log}), f"Syncthing while you are logged in, {budget_note()}")
         if not OUT.simulate:
             os.makedirs(state_dir(cfg), exist_ok=True)
-        before = run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"]).returncode == 0
-        launchd_load(f"gui/{os.getuid()}", LABEL, path, changed)
-        return changed or not before
+        if launchd_load(f"gui/{os.getuid()}", LABEL, path, changed):
+            changes += 1
+        return changes
     unit = "syncthing.service"
     if run(["systemctl", "--user", "is-active", unit]).stdout.strip() == "active":
-        return False
+        return changes
+    out(f"    > {unit}: enabled and started (was not active)")
     p = run(["systemctl", "--user", "enable", "--now", unit], "Syncthing while you are logged in", changes=True)
     if p.returncode != 0:
         err("00053", f"systemctl --user enable --now {unit} failed [rc {p.returncode}]: {p.stderr.strip()}")
-    return True
+    return changes + 1
 
 
-def ensure_check_agent(cfg: Config) -> None:
+def ensure_check_agent(cfg: Config) -> int:
     PHASE[0] = "installing the check agent"
     me = os.path.abspath(sys.argv[0])
     argv = [me, "check", "-Q"] + (["--config", cfg.path] if cfg.path else [])
@@ -2005,8 +2012,7 @@ def ensure_check_agent(cfg: Config) -> None:
         path = os.path.expanduser(f"~/Library/LaunchAgents/{CHECK_LABEL}.plist")
         changed = write_file(path, plist(CHECK_LABEL, argv, {"StartInterval": cfg.check_interval, "RunAtLoad": True}),
                              f"runs `check` every {cfg.check_interval}s, {budget_note()}")
-        launchd_load(f"gui/{os.getuid()}", CHECK_LABEL, path, changed)
-        return
+        return 1 if launchd_load(f"gui/{os.getuid()}", CHECK_LABEL, path, changed) else 0
     d = os.path.expanduser("~/.config/systemd/user")
     a = write_file(os.path.join(d, f"{CHECK_LABEL}.service"),
                    f"[Unit]\nDescription={NAME} check\n\n[Service]\nType=oneshot\nExecStart={shlex.join(argv)}\n"
@@ -2018,6 +2024,7 @@ def ensure_check_agent(cfg: Config) -> None:
     if a or b:
         run(["systemctl", "--user", "daemon-reload"], "the units changed", changes=True)
         run(["systemctl", "--user", "enable", "--now", f"{CHECK_LABEL}.timer"], "start it", changes=True)
+    return int(a) + int(b)
 
 
 def cmd_install(cfg: Config) -> int:
@@ -2031,9 +2038,9 @@ def cmd_install(cfg: Config) -> int:
         err("00055", f"HUB is empty -- the config ({cfg.path}) names no hub")
     kind = cfg.service_of(host)
     out(f" >>> {host} ({'hub' if host == cfg.hub else 'peer'}; SERVICE={kind}) as {user}")
-    started = ensure_service(cfg, kind) if kind != "none" else False
+    service_changes = ensure_service(cfg, kind) if kind != "none" else 0
     api = connect(cfg)
-    wait_up(api, 60 if started else 5)
+    wait_up(api, 60 if service_changes else 5)
     PHASE[0] = "comparing this host with the config"
     my_id = jstr(api.obj("/rest/system/status"), "myID")
     twin = [h for h, d in cfg.devices.items() if d == my_id and h != host]
@@ -2084,10 +2091,9 @@ def cmd_install(cfg: Config) -> int:
     trusted = True
     if plan.cert:
         api, trusted = fix_gui_cert(cfg, api, plan.cert)
-    if cfg.check_agent:
-        ensure_check_agent(cfg)
+    check_changes = ensure_check_agent(cfg) if cfg.check_agent else 0
     made = "would be made (-S)" if OUT.simulate else "made"
-    n = len(plan.todo())
+    n = service_changes + len(plan.todo()) + check_changes
     if trusted:
         out(f" >>> {'nothing to change: as configured' if not n else f'{n} change(s) {made}'} [{n}]")
     else:                                # the one change a run cannot force: macOS asks a person
@@ -3812,6 +3818,98 @@ def t_service_process_type(t: T) -> None:
           ("Standard", "me", True, True))
 
 
+def t_install_service_count(t: T) -> None:
+    """The real case (macado, 2026-12-30 12:39:11, step 2715e8): --install rewrote the LaunchAgent
+    plist (ProcessType Background -> Standard) and restarted Syncthing while Syncthing's own API
+    settings already matched, then printed '>>> nothing to change: as configured [0]' because the
+    last line counted only plan.todo()."""
+    open(t.p("st", "cert.pem"), "w").close()
+    with open(t.p("bin", "syncthing"), "w") as fh:
+        fh.write("#!/bin/dash\nexit 0\n")
+    os.chmod(t.p("bin", "syncthing"), 0o755)
+    t.conf(SERVICE="agent", CHECK_AGENT="yes")
+    if ON_MAC:
+        loaded_dir = t.p("loaded")
+        os.makedirs(loaded_dir)
+        with open(t.p("bin", "pgrep"), "w") as fh:
+            fh.write("#!/bin/dash\nexit 1\n")
+        with open(t.p("bin", "launchctl"), "w") as fh:
+            fh.write(f"#!/bin/dash\ndir={shlex.quote(loaded_dir)}\ncase $1 in\n"
+                     f"  print) [ -e \"$dir/${{2##*/}}\" ] ;;\n"
+                     f"  bootout) rm -f \"$dir/${{2##*/}}\" ;;\n"
+                     f"  bootstrap) lbl=${{3##*/}}; touch \"$dir/${{lbl%.plist}}\" ;;\nesac\n")
+        for name in ("pgrep", "launchctl"):
+            os.chmod(t.p("bin", name), 0o755)
+        rc, o, _ = t.run("--install")
+        t.is_("initial --install: rc 0, changes counted", (rc, "change(s) made" in o), (0, True))
+        rc, o, _ = t.run("--install")
+        t.is_("second --install: nothing to change [0]",
+              (rc, o.splitlines()[-1]), (0, " >>> nothing to change: as configured [0]"))
+        agent_path = t.p("home", "Library", "LaunchAgents", f"{LABEL}.plist")
+        with open(agent_path, "rb") as fh:
+            pl = cast(JObj, plistlib.load(fh))
+        pl["ProcessType"] = "Background"
+        with open(agent_path, "wb") as fh:
+            plistlib.dump(pl, fh)
+        rc, o, _ = t.run("-S", "--install")
+        with open(agent_path, "rb") as fh:
+            still_bg = cast(JObj, plistlib.load(fh)).get("ProcessType")
+        t.is_("-S --install with only service plist changed: counts 1 would be made, leaves plist untouched",
+              (rc, agent_path in o, o.splitlines()[-1], still_bg),
+              (0, True, " >>> 1 change(s) would be made (-S) [1]", "Background"))
+        rc, o, _ = t.run("--install")
+        with open(agent_path, "rb") as fh:
+            now_std = cast(JObj, plistlib.load(fh)).get("ProcessType")
+        t.is_("--install rewriting only service plist: counts 1 change made, updates ProcessType",
+              (rc, agent_path in o, "nothing to change" in o, o.splitlines()[-1], now_std),
+              (0, True, False, " >>> 1 change(s) made [1]", "Standard"))
+        rc, o, _ = t.run("--install")
+        t.is_("second --install after service rewrite: nothing to change [0]",
+              (rc, o.splitlines()[-1]), (0, " >>> nothing to change: as configured [0]"))
+        t.conf(SERVICE="agent", CHECK_AGENT="yes", CHECK_INTERVAL="10m")
+        rc, o, _ = t.run("--install")
+        check_path = t.p("home", "Library", "LaunchAgents", f"{CHECK_LABEL}.plist")
+        t.is_("--install rewriting only check-agent plist: counts 1 change made",
+              (rc, check_path in o, o.splitlines()[-1]), (0, True, " >>> 1 change(s) made [1]"))
+        rc, o, _ = t.run("--install")
+        t.is_("second --install after check-agent rewrite: nothing to change [0]",
+              (rc, o.splitlines()[-1]), (0, " >>> nothing to change: as configured [0]"))
+        os.remove(os.path.join(loaded_dir, LABEL))
+        rc, o, _ = t.run("--install")
+        t.is_("--install starting an unloaded service: names it and counts 1 change made",
+              (rc, f"    > {LABEL}: started (was not loaded)" in o, o.splitlines()[-1]),
+              (0, True, " >>> 1 change(s) made [1]"))
+        rc, o, _ = t.run("--install")
+        t.is_("second --install once loaded: nothing to change [0]",
+              (rc, o.splitlines()[-1]), (0, " >>> nothing to change: as configured [0]"))
+    else:
+        active = t.p("active")
+        with open(t.p("bin", "systemctl"), "w") as fh:
+            fh.write(f"#!/bin/dash\nflag={shlex.quote(active)}\n"
+                     f"case \"$*\" in *is-active*) [ -e \"$flag\" ] && echo active || echo inactive ;;\n"
+                     f"  *enable*) touch \"$flag\" ;; esac\n")
+        os.chmod(t.p("bin", "systemctl"), 0o755)
+        t.run("--install")
+        rc, o, _ = t.run("--install")
+        t.is_("second --install: nothing to change [0]",
+              (rc, o.splitlines()[-1]), (0, " >>> nothing to change: as configured [0]"))
+        os.remove(active)
+        rc, o, _ = t.run("--install")
+        t.is_("--install starting an inactive service: counts 1 change made",
+              (rc, "syncthing.service: enabled and started" in o, o.splitlines()[-1]),
+              (0, True, " >>> 1 change(s) made [1]"))
+        rc, o, _ = t.run("--install")
+        t.is_("second --install once active: nothing to change [0]",
+              (rc, o.splitlines()[-1]), (0, " >>> nothing to change: as configured [0]"))
+        t.conf(SERVICE="agent", CHECK_AGENT="yes", CHECK_INTERVAL="10m")
+        rc, o, _ = t.run("--install")
+        t.is_("--install rewriting only check timer: counts 1 change made",
+              (rc, f"{CHECK_LABEL}.timer" in o, o.splitlines()[-1]), (0, True, " >>> 1 change(s) made [1]"))
+        rc, o, _ = t.run("--install")
+        t.is_("second --install after check timer rewrite: nothing to change [0]",
+              (rc, o.splitlines()[-1]), (0, " >>> nothing to change: as configured [0]"))
+
+
 def t_api_pinned(t: T) -> None:
     # the web UI's certificate is trusted by being EXACTLY the one in https-cert.pem -- never
     # as a trust anchor: Apple's python (LibreSSL 2.8.3) refuses Syncthing's own certificate
@@ -4245,6 +4343,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("--install: a changed service is reloaded once launchd has let go of the old one", t_launchd_reload),
     ("--install: every launchd job starts in my-load's CPU budget", t_cpu_budget),
     ("--install: the macOS service runs with ProcessType Standard, never Background", t_service_process_type),
+    ("--install: service and check-agent changes are counted in the summary line", t_install_service_count),
     ("--install: waits for the hub, or warns", t_wait_hub),
     ("doctor: every section, read-only", t_doctor),
     ("doctor: a connected device that takes nothing is named a stall, with its time", t_doctor_stall),
