@@ -176,6 +176,19 @@ A NEW server: set `HUB=<new name>` and its addresses; every peer's next
 - The folder ROOT must be writable by the syncing user: the marker,
   `.stignore`, `.stversions` and the temporary files are written there.
 - Never put an application's live database inside a synced folder.
+- **Small files that must arrive soon get a folder of their own**, beside
+  the big one:
+
+      FOLDER_data="/srv/data hosts=server,laptop"
+      FOLDER_state="/srv/state hosts=server,laptop"
+
+  Syncthing handles each folder in a loop of its own, so a file in `state`
+  waits neither for a scan nor for a pull of `data`; the two still share the
+  connection. Put it beside, not inside: my-syncthing does not take an inner
+  folder's files out of the outer one. Run `--install` on every host while
+  the new folder is still empty: then it sends and receives everywhere at
+  once. A peer whose folder already holds files starts receive-only, and
+  files that peer keeps writing would hold it there.
 
 ## disable / enable
 
@@ -309,6 +322,20 @@ functions each selected test and its subprocesses ran. The gate also reads
 `my-syncthing.tests.links` for explicit links from definitions to tests.
 
 ## Learned
+
+### 2026-12-29 20:00  #FROM:two test instances of Syncthing v2.2.0
+
+- A file that changes while its folder pulls waits until that pull has
+  ended, whatever the folder's `order`: `smallestFirst` sorts only what the
+  running pull already holds.
+- A `sub=` scan waits for a running scan of the same folder (1.67 s, to that
+  scan's end), not for another folder's (0.00 s).
+- Folders share the connection: a small folder's file waits behind the
+  blocks already asked for by a big one. `pullerMaxPendingKiB=4096` on the
+  big folder about halved that wait.
+- Ignoring a subfolder on one side deletes nothing on either side.
+- A folder started receive-only never sends the files its own host goes on
+  changing: they stay local changes.
 
 ### 2026-12-21 20:22  #FROM:POST /rest/db/scan, GET /rest/db/status and GET /rest/events (Syncthing v2.2.0)
 
