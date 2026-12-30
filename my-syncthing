@@ -1226,22 +1226,36 @@ class Condition:
     grace: int = 0
 
 
+def hub_away(cfg: Config, f: Facts) -> bool:
+    """This host is a peer without a connection to its hub: nothing can sync here."""
+    return (f.host != cfg.hub and cfg.hub in cfg.devices
+            and f.conns.get(cfg.devices[cfg.hub], {}).get("connected") is not True)
+
+
+def unknown(cfg: Config, f: Facts) -> frozenset[str]:
+    """The conditions this host cannot judge now: neither held nor cleared. Offline, that is the hub's
+    state. Without the hub, it is what only a sync can settle: Syncthing keeps a failed pull's error,
+    and the bytes it needs, until a pull succeeds."""
+    return (frozenset({"hub-unreachable"} if f.offline else ())
+            | frozenset({"folder-error", "out-of-sync"} if hub_away(cfg, f) else ()))
+
+
 def conditions(cfg: Config, f: Facts) -> list[Condition]:
     found: list[Condition] = []
-    if f.host != cfg.hub and cfg.hub in cfg.devices:
-        c = f.conns.get(cfg.devices[cfg.hub], {})
-        if c.get("connected") is not True and not f.offline:
-            found.append(Condition("hub-unreachable", f"hub {cfg.hub} not connected [{f.dials}]", cfg.hub_grace))
+    dark = unknown(cfg, f)
+    if hub_away(cfg, f) and "hub-unreachable" not in dark:
+        found.append(Condition("hub-unreachable", f"hub {cfg.hub} not connected [{f.dials}]", cfg.hub_grace))
     for fo in f.folders:
         if fo.paused:
             continue
-        if fo.errors:
+        # state `error` is the folder's own (its disk full, its path gone): no hub needed to judge it
+        if fo.state == "error" or (fo.errors and "folder-error" not in dark):
             found.append(Condition("folder-error", f"{fo.id}: {fo.errors} error(s), state {fo.state}"
                                    f"{': ' + fo.error if fo.error else ''} (`{NAME} diag errors`)"))
         if fo.conflicts:
             found.append(Condition("conflicts", f"{fo.id}: {fo.conflicts} *.sync-conflict-* file(s) "
                                    f"(`{NAME} -V status` names them)"))
-        if fo.need_bytes:
+        if fo.need_bytes and "out-of-sync" not in dark:
             found.append(Condition("out-of-sync", f"{fo.id}: needs {human(fo.need_bytes)} [state {fo.state}]",
                                    cfg.sync_grace))
         for r in fo.remotes:
@@ -1398,14 +1412,14 @@ def cmd_check(cfg: Config) -> int:
     host = this_host()
     st = load_state(cfg)
     now = time.time()
-    offline = ""
+    dark: frozenset[str] = frozenset()
     try:
         facts = gather(cfg, connect(cfg), host, st, now)
         track_remotes(st, facts, now)
         paused_now = {fo.id for fo in facts.folders if fo.paused}
         for fid in [x for x in st["starting"] if x not in paused_now]:
             del st["starting"][fid]
-        conds, offline = conditions(cfg, facts), facts.offline
+        conds, dark = conditions(cfg, facts), unknown(cfg, facts)
     except Down as e:
         conds = no_answer(cfg, e)
     PHASE[0] = "telling the conditions"
@@ -1430,8 +1444,8 @@ def cmd_check(cfg: Config) -> int:
                   + time.strftime("%Y-%m-%d %H:%M", time.localtime(rec["first"] + c.grace)) + every)
             rec["later"] = now
     for name in [n for n in seen if n not in {c.name for c in conds}]:
-        # Offline, the hub's state is unknown, not cleared: forget it, so its clock starts afresh.
-        if seen[name].get("now") and not (offline and name == "hub-unreachable"):
+        # Unknown is not cleared: forget it without a word, so its clock starts afresh.
+        if seen[name].get("now") and name not in dark:
             alert(cfg.alert_now, f"{NAME} {host}: {name} cleared", "")
         del seen[name]
     save_state(cfg, st)
@@ -2939,7 +2953,7 @@ def t_install(t: T) -> None:
 
 
 def t_install_resume(t: T) -> None:
-    # 1. Real case (989aba, 2026-12-29): --install adds hub_files paused, then POST ignores fails;
+    # 1. Real case (2026-12-29): --install adds hub_files paused, then POST ignores fails;
     #    a resumed --install sets the ignores and finishes starting it.
     os.makedirs(t.p("hub_files"))
     t.conf(FOLDER_hub_files=f"{t.p('hub_files')} hosts=hubx,{t.host} ignore=(?d).DS_Store")
@@ -3309,6 +3323,51 @@ def t_offline(t: T) -> None:
     with open(t.p("state", "state.json")) as fh:
         st = cast(dict[str, dict[str, object]], json.load(fh))
     t.is_("...its clock starts afresh once back", "hub-unreachable" in st["conditions"], False)
+
+
+def t_hub_away(t: T) -> None:
+    """The real case: a laptop lost its hub 2026-12-30 20:03-21:59, one file's pull cut off. Syncthing
+    kept the error and the need ('no connected device has the required version of this file'), and
+    `check` mailed folder-error and out-of-sync beside hub-unreachable: three alerts for one cause."""
+    def told() -> list[str]:
+        return [a.split("|")[1].split(": ", 1)[1] for a in t.alerts()]
+
+    def pull_fails(text: str) -> None:
+        t.stub.file_errors["data"] = [{"path": "peer.ticks", "error": text}]
+        t.stub.need["data"] = 120
+
+    t.run("--install")
+    t.hub_up()
+    pull_fails("syncing: finishing: pull: connection closed")
+    rc, _, e = t.run("check")
+    t.is_("the hub connected: both told, as ever", (rc, sorted(told())), (1, ["folder-error", "out-of-sync"]))
+    t.hub_up(False)
+    pull_fails("syncing: finishing: pull: no connected device has the required version of this file")
+    rc, _, e = t.run("check")
+    t.is_("the hub gone: hub-unreachable alone, the two neither held nor 'cleared'",
+          (rc, e.count("!!!"), "!!! hub-unreachable: " in e, told()[2:]), (1, 1, True, ["hub-unreachable"]))
+    _, o, _ = t.run("status")
+    t.has("...status still shows the folder's need and its error", o, "idle, needs 120 B")
+    t.has("...with the count", o, "1 error(s)")
+    n = len(t.alerts())
+    rc, _, e = t.run("check", plant="offline=Network is unreachable")
+    t.is_("offline too: nothing told", (rc, e, len(t.alerts())), (0, "", n))
+    t.stub.state["data"] = "error"
+    t.stub.error["data"] = "folder path missing"
+    rc, _, e = t.run("check", plant="offline=Network is unreachable")
+    t.is_("the folder's own error needs no hub: told", (rc, e.count("!!!"), told()[n:]), (1, 1, ["folder-error"]))
+    t.has("...in Syncthing's words", e, "state error: folder path missing")
+    t.stub.state["data"], t.stub.error["data"] = "idle", ""
+    t.run("check", plant="offline=Network is unreachable")
+    n = len(t.alerts())
+    t.hub_up()
+    t.conf(SYNC_GRACE="1h")
+    rc, _, e = t.run("check")
+    t.is_("the hub back, the pull still failing: folder-error told again, out-of-sync's SYNC_GRACE afresh",
+          (rc, e.count("!!!"), told()[n:]), (1, 1, ["folder-error"]))
+    t.stub.file_errors["data"], t.stub.need["data"] = [], 0
+    rc, _, _ = t.run("check")
+    t.is_("the pull through: healthy, its 'cleared' told", (rc, told()[n + 1:]), (0, ["folder-error cleared"]))
 
 
 def t_disk_low(t: T) -> None:
@@ -4318,6 +4377,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("check: drift", t_drift),
     ("check: grace, alert now, later once, cleared", t_alerts),
     ("check: this Mac offline tells no hub-unreachable", t_offline),
+    ("check: the hub away tells no failed pull and no out-of-sync", t_hub_away),
     ("check: offline only on no route, not on a refused socket", t_no_route),
     ("check: a dark wake is offline, even with a route", t_dark_wake),
     ("check: disk-low before Syncthing's floor, the folder's error text", t_disk_low),

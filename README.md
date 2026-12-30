@@ -230,10 +230,18 @@ while it is taking them, not `in sync`), `drift` (a setting not as configured).
 out, or it is a Mac in a dark wake (`pmset -g systemstate` lists no
 `Graphics`). A Mac asleep on battery still runs `check` in its dark wakes,
 with no network or with a route but no name lookup, and the hub's state is
-then unknown, not bad. The condition is forgotten without a `cleared`, so its
-`HUB_GRACE` starts afresh once the Mac is back; `status` adds `-- this Mac is
-offline [<why>]` to the hub line. A socket a sandbox or firewall refuses is
-no missing route: the hub is judged as usual.
+then unknown, not bad. `status` adds `-- this Mac is offline [<why>]` to the
+hub line. A socket a sandbox or firewall refuses is no missing route: the hub
+is judged as usual.
+
+`out-of-sync`, and a `folder-error` from failed pulls, are not told on a peer
+while its hub is not connected: Syncthing keeps both until a pull succeeds, and
+without the hub none can. `hub-unreachable` tells the cause; `status` still
+shows what each folder needs and its errors. A folder in state `error` (its
+disk full, its path gone) is told with or without the hub.
+
+A condition that cannot be judged this way is forgotten without a `cleared`:
+once it can be again, it is told anew if it holds, its grace started afresh.
 
 `disk-low` tells that a disk is filling up while Syncthing still syncs. Below
 a floor of free space Syncthing stops: every folder, when the volume of its
