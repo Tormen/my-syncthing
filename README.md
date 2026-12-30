@@ -146,7 +146,10 @@ a second run prints nothing to change.
    <label> -- <command>`, which becomes the command in the same pid. It
    waits only while the budget is overrun or a run of priority 9+ is ahead,
    and counts what it really uses. Without my-load: the command alone. Each
-   written job says which.
+   written job says which. The Syncthing service plist uses `ProcessType
+   Standard` (not `Background`, which throttles CPU and disk I/O behind
+   lower-priority batch jobs); Syncthing's own `setLowPriority` (`nice` +9)
+   still yields to interactive apps.
 8. On a peer: the first connection to the hub, waited for up to
    `CONNECT_WAIT`; if none comes, a warning names the addresses dialled and
    the hub's listen ports to check in its firewall.

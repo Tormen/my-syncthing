@@ -1842,6 +1842,16 @@ def plist(label: str, argv: list[str], extra: JObj) -> bytes:
     return plistlib.dumps(d)
 
 
+def service_plist(cfg: Config, binary: str, extra: JObj) -> bytes:
+    """The macOS launchd plist of the Syncthing service (LaunchDaemon or LaunchAgent): ProcessType
+    Standard, never Background -- Background (PRIO_DARWIN_BG / IOPOL_THROTTLE) starved Syncthing
+    (NI 9) to 0.1-1.1% CPU and 20 MB/s hashing behind handbrakeCLI (NI 15, 270% CPU) and backupd
+    (macado, 2026-12-30: 40 GB data scan >38m, /rest/db/completion >20s not-answering, hub ticks
+    stalled); Syncthing's own setLowPriority (NI 9) still yields to interactive apps (NI 0)."""
+    return plist(LABEL, serve_args(cfg, binary), {
+        "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Standard", **extra})
+
+
 FIREWALL: Final = "my-little-snitch"       # Little Snitch's rules from the command line -- optional
 _little_snitch_app = "/Applications/Little Snitch.app"
 
@@ -1913,8 +1923,8 @@ def install_root(cfg: Config) -> int:
     out(f" >>> {host}: Syncthing from boot, as {cfg.sync_user} (SERVICE=daemon)")
     if ON_MAC:
         path = f"/Library/LaunchDaemons/{LABEL}.plist"
-        data = plist(LABEL, serve_args(cfg, binary), {
-            "UserName": cfg.sync_user, "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
+        data = service_plist(cfg, binary, {
+            "UserName": cfg.sync_user,
             "EnvironmentVariables": {"HOME": pw.pw_dir, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}})
         changed = write_file(path, data, f"the daemon, run as {cfg.sync_user}, {budget_note()}")
         if changed and not OUT.simulate:
@@ -1971,8 +1981,7 @@ def ensure_service(cfg: Config, kind: str) -> bool:
     if ON_MAC:
         path = os.path.expanduser(f"~/Library/LaunchAgents/{LABEL}.plist")
         log = os.path.join(state_dir(cfg), "syncthing.log")
-        changed = write_file(path, plist(LABEL, serve_args(cfg, binary), {
-            "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
+        changed = write_file(path, service_plist(cfg, binary, {
             "StandardOutPath": log, "StandardErrorPath": log}), f"Syncthing while you are logged in, {budget_note()}")
         if not OUT.simulate:
             os.makedirs(state_dir(cfg), exist_ok=True)
@@ -3770,6 +3779,39 @@ def t_cpu_budget(t: T) -> None:
     t.is_("...said beside each", o.count(f"outside a CPU budget: no {LOAD} on PATH"), 2)
 
 
+def t_service_process_type(t: T) -> None:
+    """The real case (macado, 2026-12-30): ProcessType Background (PRIO_DARWIN_BG / IOPOL_THROTTLE)
+    starved Syncthing (NI 9) to 0.1-1.1% CPU and 20.36 MB/s hashing behind handbrakeCLI (NI 15,
+    270% CPU) and backupd, leaving the 40 GB data scan unfinished after 38m and /rest/db/completion
+    timing out >20s. Both LaunchAgent and LaunchDaemon plists use ProcessType Standard."""
+    if not ON_MAC:
+        t.ok("(macOS only: launchd)")
+        return
+    for name, body in (("launchctl", '[ "$1" != print ]'), ("pgrep", "exit 1"), ("syncthing", "exit 0")):
+        with open(t.p("bin", name), "w") as fh:
+            fh.write(f"#!/bin/dash\n{body}\n")
+        os.chmod(t.p("bin", name), 0o755)
+    open(t.p("st", "cert.pem"), "w").close()
+    cfg = read_config(t.p("conf"))
+    saved = {k: os.environ.get(k, "") for k in ("PATH", "HOME")}
+    os.environ["PATH"], os.environ["HOME"] = t.p("bin"), t.p("home")
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            ensure_service(cfg, "agent")
+    finally:
+        os.environ["PATH"], os.environ["HOME"] = saved["PATH"], saved["HOME"]
+    agent_path = os.path.join(t.p("home", "Library", "LaunchAgents"), f"{LABEL}.plist")
+    with open(agent_path, "rb") as fh:
+        agent = cast(JObj, plistlib.load(fh))
+    t.is_("LaunchAgent: ProcessType Standard, RunAtLoad, KeepAlive",
+          (agent.get("ProcessType"), agent.get("RunAtLoad"), agent.get("KeepAlive")),
+          ("Standard", True, True))
+    daemon = cast(JObj, plistlib.loads(service_plist(cfg, t.p("bin", "syncthing"), {"UserName": "me"})))
+    t.is_("LaunchDaemon: ProcessType Standard, UserName kept",
+          (daemon.get("ProcessType"), daemon.get("UserName"), daemon.get("RunAtLoad"), daemon.get("KeepAlive")),
+          ("Standard", "me", True, True))
+
+
 def t_api_pinned(t: T) -> None:
     # the web UI's certificate is trusted by being EXACTLY the one in https-cert.pem -- never
     # as a trust anchor: Apple's python (LibreSSL 2.8.3) refuses Syncthing's own certificate
@@ -4202,6 +4244,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("--install: the web UI certificate -- a refused trust is not counted as made", t_cert_denied),
     ("--install: a changed service is reloaded once launchd has let go of the old one", t_launchd_reload),
     ("--install: every launchd job starts in my-load's CPU budget", t_cpu_budget),
+    ("--install: the macOS service runs with ProcessType Standard, never Background", t_service_process_type),
     ("--install: waits for the hub, or warns", t_wait_hub),
     ("doctor: every section, read-only", t_doctor),
     ("doctor: a connected device that takes nothing is named a stall, with its time", t_doctor_stall),
